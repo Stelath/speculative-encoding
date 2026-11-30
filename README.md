@@ -133,6 +133,32 @@ answers = answer_vllm("encoded/", max_model_len=40960)          # vLLM in a subp
 - **Prefix algebra.** `prefix_ops` concatenates separately encoded documents, extends a
   served prefix with native tokens and truncates.
 
+## Speed
+
+Time to first token, native prefill vs answering from a translated cache, with the source's reading and the
+translator's encoder output done ahead of time (`encode_memory`, kept on the GPU with `memory.to("cuda")`):
+
+| 1x H200, released translator | 32k tokens | 128k tokens |
+|---|---|---|
+| ministral3-8b -> qwen3-14b (full attention) | 2.17 s -> 0.45 s (4.8x) | 17.9 s -> 1.82 s (9.9x) |
+| qwen3-14b -> qwen3.5-9b (gated delta) | 0.92 s -> 0.72 s (1.3x) | 4.98 s -> 2.82 s (1.8x) |
+
+Translated = translation (fastest of 5 runs) + first token with the prefix injected into vLLM. Reproduce with
+`examples/benchmark_ttft.py`, or on a Baseten GPU:
+
+```bash
+HF_SECRET=<secret> ACCELERATOR=H200 SOURCE=ministral3-8b TARGET=qwen3-14b BENCHMARK="--tokens 32768,131072" \
+  uvx truss train push run_on_baseten.py --job-name speculative-encoding-ttft
+```
+
+- Full-attention targets write the cache straight from each layer's frozen K/V projections, and hybrid targets
+  (Gemma 3 / 4, Qwen 3.5) stream it through their attention and gated-delta layers; neither runs the target model.
+  Requests with compressed caches still build the target's HF cache, which the compressors score against.
+- The fast-inference defaults are the paper's timing settings (`PMT_FAST_FUSED_GLUE`, `PMT_FAST_GLUE_TUNE`,
+  `PMT_FAST_TILED_ATTENTION`; set one to `0` to turn it off). Tiled attention stays off for Ministral 3 targets.
+  The first call on a new length compiles and tunes, so time from the second.
+- The target's header is built once per encoder, and a stored memory tokenizes the document for each target once.
+
 ## Smaller GPUs
 
 - The source model stays on the CPU except during its prefill.
@@ -157,6 +183,7 @@ Read in this order:
 | File | What |
 |---|---|
 | `examples/quickstart_cpu.py` | the whole flow on CPU with tiny random models |
+| `examples/benchmark_ttft.py` | time to first token, native vs translated |
 | `speculative_encoding/api.py` | `SpeculativeEncoder`, `MultiTargetEncoder`, `Encoded`, `answer_vllm` |
 | `speculative_encoding/cli.py` | `split`, `encode`, `answer` |
 | `speculative_encoding/encode.py` | the encode stage: translator direction, cache writers, KVzip selection, stored encoder output |
