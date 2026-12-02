@@ -24,25 +24,18 @@ import torch
 # ``glue_tune`` are read once, when ``translator.fast_inference`` is imported. ``HF_TOKEN``
 # is read as Hugging Face reads it.
 
-PREFIX_DEVICES = ("cpu", "pinned", "device")
-
-
-def _choice(name, value, choices):
-    if value not in choices:
-        raise ValueError(f"{name} must be one of {choices}, not {value!r}")
-    return value
-
-
 @dataclass(frozen=True)
 class Settings:
+    # The paper's timing runs had all three on (same math; set to 0 to turn one off).
     # Fast path (levels >= 5): tiled window attention instead of FlashAttention-2 with one
-    # sequence per token. Off for Ministral 3 targets in the paper runs (the kernel
-    # faulted on some 128k shapes).
-    tiled_attention: bool = False  # PMT_FAST_TILED_ATTENTION=1
+    # sequence per token. ``SpeculativeEncoder`` turns it off for Ministral 3 targets, as the
+    # paper runs did (the kernel faulted on some 128k shapes).
+    tiled_attention: bool = True  # PMT_FAST_TILED_ATTENTION
     # Fast path (levels >= 4): fused norm / residual / gate glue kernels.
-    fused_glue: bool = False  # PMT_FAST_FUSED_GLUE=1
-    # With fused glue: let Inductor tune its kernels' launch configurations.
-    glue_tune: bool = False  # PMT_FAST_GLUE_TUNE=1
+    fused_glue: bool = True  # PMT_FAST_FUSED_GLUE
+    # With fused glue: let Inductor tune its kernels' launch configurations (a longer first
+    # compile).
+    glue_tune: bool = True  # PMT_FAST_GLUE_TUNE
     # Eval harness (ShardedTranslator.kv): translate documents longer than this many target
     # tokens in serial shards (0: whole).
     translate_chunk: int = 0  # PMT_TRANSLATE_CHUNK
@@ -55,27 +48,19 @@ class Settings:
     cache_tolerance: float = 2e-2  # UT_BF16_CACHE_TOLERANCE
     # vLLM connector with tensor parallelism > 1: folder the workers load each prefix from.
     vllm_export_dir: str | None = None  # PMT_VLLM_EXPORT_DIR
-    # SpeculativeEncoder.encode: where served prefixes end up (encode.prefix_offload).
-    # "cpu": pageable CPU memory, copied through two small pinned staging buffers; "pinned":
-    # pinned CPU memory (the vLLM connector uploads it asynchronously; torch keeps freed
-    # pinned blocks cached); "device": left on the encoder's device, outside vLLM's
-    # gpu_memory_utilization budget (no copy; the connector reads it there).
-    prefix_device: str = "cpu"  # PMT_PREFIX_DEVICE
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "Settings":
         env = os.environ if environ is None else environ
         return cls(
-            tiled_attention=env.get("PMT_FAST_TILED_ATTENTION", "0") == "1",
-            fused_glue=env.get("PMT_FAST_FUSED_GLUE", "0") == "1",
-            glue_tune=env.get("PMT_FAST_GLUE_TUNE", "0") == "1",
+            tiled_attention=env.get("PMT_FAST_TILED_ATTENTION", "1") == "1",
+            fused_glue=env.get("PMT_FAST_FUSED_GLUE", "1") == "1",
+            glue_tune=env.get("PMT_FAST_GLUE_TUNE", "1") == "1",
             translate_chunk=int(env.get("PMT_TRANSLATE_CHUNK", "0")),
             source_chunk=int(env.get("PMT_SOURCE_CHUNK", "32768")),
             gdn_full_module=env.get("PMT_GDN_FULL_MODULE") == "1",
             cache_tolerance=float(env.get("UT_BF16_CACHE_TOLERANCE", "2e-2")),
             vllm_export_dir=env.get("PMT_VLLM_EXPORT_DIR"),
-            prefix_device=_choice("PMT_PREFIX_DEVICE", env.get("PMT_PREFIX_DEVICE", "cpu"),
-                                  PREFIX_DEVICES),
         )
 
 
