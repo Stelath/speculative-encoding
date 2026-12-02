@@ -52,7 +52,8 @@ class Encoded:
 
     target: str
     arm: str  # "full", or "c16" / "c64" / "c128"
-    # CPU tensor [layers, 2, tokens, kv_heads, head_dim], or a dict for hybrid targets
+    # tensor [layers, 2, tokens, kv_heads, head_dim], or a dict for hybrid targets; where
+    # encode(prefix_device=...) put it (default the CPU)
     prefix: Any
     # header + document ids (full), or header + kept slot ids (compressed)
     prefix_ids: list[int]
@@ -403,8 +404,11 @@ class SpeculativeEncoder:
         selected by, one per target document token: ``True`` the full vector
         (``selection_scores``), an int ``k`` the top ``k`` (``selection_top``). Slots and
         prefixes are the same either way.
-        ``prefix_device``: where the returned prefixes live (default the CPU; ``"cuda"`` keeps
-        them on the GPU for a vLLM engine in this process, skipping the host copy)."""
+        ``prefix_device``: where the returned prefixes live: ``"cpu"`` (default; pageable,
+        copied through two small pinned staging buffers), ``"pinned"`` (pinned CPU memory, which
+        the vLLM connector uploads asynchronously, but which torch keeps cached after the
+        prefix is freed), or ``"cuda"`` (left on the GPU for a vLLM engine in this process,
+        outside its ``gpu_memory_utilization`` budget; no copy)."""
 
         if return_scores is not False and not (
                 return_scores is True or (isinstance(return_scores, int) and return_scores > 0)):
@@ -579,7 +583,7 @@ class SpeculativeEncoder:
                       doc_tokens=len(sample.target.doc_ids), engine=self.engine)
         meta = {"source": self.source_key, "source_doc_tokens": len(sample.source.doc_ids)}
         result = EncodedDocument(Encoded(
-            arm="full", prefix=E.prefix_to(full_prefix, prefix_device),
+            arm="full", prefix=self._served(full_prefix, prefix_device),
             prefix_ids=header + list(sample.target.doc_ids), questions=list(questions),
             meta=meta, **common))
         # Character spans of the target document tokens, in the caller's string (the
@@ -613,13 +617,25 @@ class SpeculativeEncoder:
                         item_meta["selection_top"] = {"positions": top.indices.tolist(),
                                                       "scores": top.values.tolist()}
                 result.compressed[(question["row_id"], ratio)] = Encoded(
-                    arm=f"c{ratio:g}", prefix=E.prefix_to(prefix, prefix_device), questions=[question],
+                    arm=f"c{ratio:g}", prefix=self._served(prefix, prefix_device), questions=[question],
                     prefix_ids=header + [int(sample.target.doc_ids[i]) for i in kept],
                     meta=item_meta, **common)
                 del prefix
         del states, cache, header_cache, doc, full, doc_states, full_prefix
         settings.empty_cache(device)
         return result
+
+    def _served(self, prefix, where):
+        """``prefix`` where ``encode(prefix_device=...)`` asks: ``"cpu"`` pageable CPU memory
+        through pinned staging buffers, ``"pinned"`` pinned CPU memory (``E.prefix_offload``),
+        any other device as ``E.prefix_to``."""
+
+        if where in ("cpu", "pinned"):
+            return E.prefix_offload(prefix, pinned=where == "pinned")
+        prefix = E.prefix_to(prefix, where)
+        # Done before returning: a consumer on another stream (the vLLM connector) reads it.
+        settings.synchronize(self.device)
+        return prefix
 
     def answer_hf(self, encoded: Encoded, questions=None, *, native: bool = False,
                   **kwargs) -> list[dict]:
