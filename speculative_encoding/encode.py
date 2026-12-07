@@ -1082,8 +1082,10 @@ class KVWriter:
                 b = idx & 1
                 if idx >= 2:
                     main_stream.wait_event(evs_done[b])
-                u = u_buf[:, :n, :]
-                proj = proj_bufs[b][:, :n, :]
+                # Contiguous views of each buffer's start: a [:, :n] slice of a partial last chunk
+                # is strided, which the fused kernels refuse.
+                u = u_buf.view(-1)[: u_buf[0, 0].numel() * L * n].view(L, n, -1)
+                proj = proj_bufs[b].view(-1)[: proj_bufs[b][0, 0].numel() * L * n].view(L, n, -1)
                 depth_readout_unit_rms(states[first:last].to(dtype), folded["readout"], L, folded["head_eps"], out=u)
                 torch.bmm(u, w_fused, out=proj)
                 evs_proj[b].record(main_stream)

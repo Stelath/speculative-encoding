@@ -3878,7 +3878,7 @@ void moe_cublaslt_ffn_fp8_s(
             z_base + st_row * d,
             up_base + e * ffn * d,
             sz_ptr,
-            ups_base + e,
+            ups_base + e * up_scale.stride(0),
             shd_ptr,
             nullptr, hfp,
             cnt, ffn, d, true, true, false, fast_accum);
@@ -3887,7 +3887,7 @@ void moe_cublaslt_ffn_fp8_s(
             hfp,
             dn_base + e * d * ffn,
             sha_ptr,
-            dns_base + e,
+            dns_base + e * down_scale.stride(0),
             nullptr,
             nullptr, y_base + st_row * d,
             cnt, d, ffn, false, false, false, fast_accum);
@@ -3965,7 +3965,7 @@ void moe_cublaslt_dn_fp8_s(
             h_base + st_row * ffn,
             dn_base + e * d * ffn,
             sh_ptr,
-            dns_base + e,
+            dns_base + e * down_scale.stride(0),
             nullptr,
             nullptr, y_base + st_row * d,
             cnt, d, ffn, false, false, false, fast_accum);

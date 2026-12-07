@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 
 import torch
@@ -31,8 +32,15 @@ _TMA_CACHE: dict[int, bool] = {}
 _CUDNN_TL = threading.local()
 
 
+def _cudnn_fp8_enabled() -> bool:
+    # Off by default: on sm100 (cuDNN 9.19 / frontend 1.28) the grouped MoE graph computed only
+    # expert 0's rows and the in-translator call hit an illegal memory access. Without a ctx,
+    # run_fast_blocks_fp8 takes the cuBLASLt per-expert path. SPECENC_FP8_CUDNN=1 opts back in.
+    return os.environ.get("SPECENC_FP8_CUDNN", "0") == "1"
+
+
 def _get_cudnn_ctx(device: torch.device):
-    if _cudnn is None:
+    if _cudnn is None or not _cudnn_fp8_enabled():
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     major, _ = torch.cuda.get_device_capability(dev_idx)
@@ -977,6 +985,10 @@ def _block_fast_cache_fp8(block, state, memory_state, dtype, want_fp8: bool = Fa
         c["dense_dn_fp8"], c["dense_dn_sc"] = _quantize_weight_tensor_fp8(ffn.down.weight)
         c["up_t_fp8"], c["up_t_sc"] = _quantize_weight_tensor_fp8(ffn.expert_up.detach().transpose(1, 2))
         c["dn_t_fp8"], c["dn_t_sc"] = _quantize_weight_tensor_fp8(ffn.expert_down.detach().transpose(1, 2))
+        # One 256-byte row per expert scale: the per-expert cuBLASLt loops index scales by stride(0), and a pointer at a
+        # 4-byte offset into a packed [E] vector fails on sm90 with CUBLAS_STATUS_NOT_SUPPORTED.
+        c["up_t_sc_rows"] = torch.nn.functional.pad(c["up_t_sc"][:, None], (0, 63)).contiguous()
+        c["dn_t_sc_rows"] = torch.nn.functional.pad(c["dn_t_sc"][:, None], (0, 63)).contiguous()
         # Uniform per-tensor quantized expert weights & folded scalar scales for cuDNN 9 grouped MoE + dense GELU
         c["dense_up_sc_ab"] = (c["dense_up_sc"] * 0.125).reshape(1, 1, 1).contiguous()
         up_raw = ffn.expert_up.detach().float().transpose(1, 2)
@@ -1072,7 +1084,8 @@ def run_fast_blocks_fp8(blocks, x, state, layout, memory=None, memory_state=None
     device = x.device
     dtype = x.dtype
     use_pdl = pdl_enabled(device)
-    fast_accum = True
+    # Fast FP8 accumulation is accurate on sm100 (rel RMS vs BF16 0.012) but not on sm90 (0.041; 0.012 without it).
+    fast_accum = torch.cuda.get_device_capability(device)[0] >= 10
     inv_act = 8.0
     sc_act, sc_hd, sc_ha, sc_qd = _fp8_act_scales(device)
 
@@ -1283,7 +1296,7 @@ def run_fast_blocks_fp8(blocks, x, state, layout, memory=None, memory_state=None
             ev_offs.synchronize()
             ops.moe_cublaslt_dn_fp8_s(
                 buf_moe_h_fp8, sc_ha,
-                c["dn_t_fp8"], c["dn_t_sc"],
+                c["dn_t_fp8"], c["dn_t_sc_rows"],
                 buf_y_sorted, host_offs.tolist(), moe_nstreams, fast_accum,
             )
         else:
@@ -1324,8 +1337,8 @@ def run_fast_blocks_fp8(blocks, x, state, layout, memory=None, memory_state=None
 
             ops.moe_cublaslt_ffn_fp8_s(
                 buf_z_sorted_fp8, sc_act,
-                c["up_t_fp8"], c["up_t_sc"],
-                c["dn_t_fp8"], c["dn_t_sc"],
+                c["up_t_fp8"], c["up_t_sc_rows"],
+                c["dn_t_fp8"], c["dn_t_sc_rows"],
                 sc_hd, sc_ha,
                 buf_moe_h_fp8, buf_y_sorted, host_offs.tolist(), moe_nstreams, fast_accum,
             )
