@@ -21,322 +21,10 @@ except ImportError:  # pragma: no cover
     _TensorDescriptor = None
 
 from speculative_encoding.translator.model import unit_rms
+from speculative_encoding.translator._cuda_ops import get_ops as get_bf16_ops
 from speculative_encoding.translator._cuda_ops_fp8 import get_fp8_ops, pdl_enabled
 
-try:
-    import cudnn as _cudnn
-except Exception:  # pragma: no cover
-    _cudnn = None
-
 _TMA_CACHE: dict[int, bool] = {}
-_CUDNN_TL = threading.local()
-
-
-def _cudnn_fp8_enabled() -> bool:
-    # Off by default: on sm100 (cuDNN 9.19 / frontend 1.28) the grouped MoE graph computed only
-    # expert 0's rows and the in-translator call hit an illegal memory access. Without a ctx,
-    # run_fast_blocks_fp8 takes the cuBLASLt per-expert path. SPECENC_FP8_CUDNN=1 opts back in.
-    return os.environ.get("SPECENC_FP8_CUDNN", "0") == "1"
-
-
-def _get_cudnn_ctx(device: torch.device):
-    if _cudnn is None or not _cudnn_fp8_enabled():
-        return None
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    major, _ = torch.cuda.get_device_capability(dev_idx)
-    if major < 10:
-        return None
-    ctxs = getattr(_CUDNN_TL, "ctxs", None)
-    if ctxs is None:
-        ctxs = {}
-        _CUDNN_TL.ctxs = ctxs
-    ctx = ctxs.get(dev_idx)
-    if ctx is None:
-        try:
-            with torch.cuda.device(dev_idx):
-                handle = _cudnn.create_handle()
-                ctx = {
-                    "handle": handle,
-                    "dense_up": {},
-                    "moe_up": {},
-                    "moe_dn": {},
-                    "ws": torch.empty((1,), device=device, dtype=torch.uint8),
-                }
-            ctxs[dev_idx] = ctx
-        except Exception:
-            ctxs[dev_idx] = False
-            return None
-    return ctx or None
-
-
-def _cudnn_ensure_ws(ctx, need_bytes: int, device: torch.device):
-    if need_bytes > ctx["ws"].numel():
-        ctx["ws"] = torch.empty((need_bytes,), device=device, dtype=torch.uint8)
-    return ctx["ws"]
-
-
-def _cudnn_dense_up_gelu_fp8(ctx, a, b_t, sc_ab, sc_d, out, stream):
-    M, K = a.shape
-    N = b_t.shape[0]
-    key = (M, N, K)
-    entry = ctx["dense_up"].get(key)
-    if entry is None:
-        a3 = a.unsqueeze(0)
-        b3 = b_t.unsqueeze(0).transpose(1, 2)
-        g = _cudnn.pygraph(
-            io_data_type=_cudnn.data_type.FP8_E4M3,
-            intermediate_data_type=_cudnn.data_type.FLOAT,
-            compute_data_type=_cudnn.data_type.FLOAT,
-        )
-        Ta = g.tensor_like(a3)
-        Tb = g.tensor_like(b3)
-        Ts = g.tensor_like(sc_ab)
-        Tsd = g.tensor_like(sc_d)
-        C = g.matmul(Ta, Tb, compute_data_type=_cudnn.data_type.FLOAT)
-        C.set_data_type(_cudnn.data_type.FLOAT)
-        C2 = g.mul(C, Ts)
-        C2.set_data_type(_cudnn.data_type.FLOAT)
-        G = g.gelu_approx_tanh(C2)
-        G.set_data_type(_cudnn.data_type.FLOAT)
-        Dt = g.mul(G, Tsd)
-        Dt.set_output(True).set_data_type(_cudnn.data_type.FP8_E4M3)
-        g.validate()
-        g.build_operation_graph()
-        g.create_execution_plans([_cudnn.heur_mode.A, _cudnn.heur_mode.FALLBACK])
-        g.check_support()
-        g.build_plans(_cudnn.build_plan_policy.ALL)
-        ws_sz = max(int(g.get_workspace_size()), 1)
-        ws = _cudnn_ensure_ws(ctx, ws_sz, a.device)
-        best_p = 0
-        n_plans = g.get_execution_plan_count()
-        if n_plans > 1 and not torch.cuda.is_current_stream_capturing():
-            vmap0 = {Ta: a3, Tb: b3, Ts: sc_ab, Tsd: sc_d, Dt: out.unsqueeze(0)}
-            _cudnn.set_stream(ctx["handle"], stream.cuda_stream)
-            best_ms = 1e30
-            e0 = torch.cuda.Event(enable_timing=True)
-            e1 = torch.cuda.Event(enable_timing=True)
-            for pi in range(min(n_plans, 12)):
-                try:
-                    g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e0.record(stream)
-                    for _ in range(3):
-                        g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e1.record(stream)
-                    e1.synchronize()
-                    ms = e0.elapsed_time(e1)
-                    if ms < best_ms:
-                        best_ms = ms
-                        best_p = pi
-                except Exception:
-                    pass
-        entry = (g, Ta, Tb, Ts, Tsd, Dt, ws_sz, best_p)
-        ctx["dense_up"][key] = entry
-    g, Ta, Tb, Ts, Tsd, Dt, ws_sz, best_p = entry
-    ws = _cudnn_ensure_ws(ctx, ws_sz, a.device)
-    _cudnn.set_stream(ctx["handle"], stream.cuda_stream)
-    g.execute_plan_at_index(
-        {Ta: a.unsqueeze(0), Tb: b_t.unsqueeze(0).transpose(1, 2), Ts: sc_ab, Tsd: sc_d, Dt: out.unsqueeze(0)},
-        ws, best_p, handle=ctx["handle"],
-    )
-
-
-def _cudnn_moe_ffn_fp8(ctx, z_sorted, w_up_t, w_dn_t, first_tok_e, sc_up, sc_hd, sc_dn, h_fp8, y_bf16, stream):
-    tot, d = z_sorted.shape
-    E, ffn, _ = w_up_t.shape
-    key = (tot, E, ffn, d)
-    up_entry = ctx["moe_up"].get(key)
-    if up_entry is None:
-        z3 = z_sorted.unsqueeze(0)
-        wu = w_up_t.transpose(1, 2)
-        g = _cudnn.pygraph(
-            io_data_type=_cudnn.data_type.FP8_E4M3,
-            intermediate_data_type=_cudnn.data_type.FLOAT,
-            compute_data_type=_cudnn.data_type.FLOAT,
-        )
-        Tz = g.tensor_like(z3)
-        Tw = g.tensor_like(wu)
-        Tft = g.tensor_like(first_tok_e)
-        Ts = g.tensor_like(sc_up)
-        Tsd = g.tensor_like(sc_hd)
-        C = g.moe_grouped_matmul(
-            token=Tz, weight=Tw, first_token_offset=Tft,
-            mode=_cudnn.moe_grouped_matmul_mode.NONE,
-            compute_data_type=_cudnn.data_type.FLOAT,
-        )
-        C.set_data_type(_cudnn.data_type.FLOAT)
-        C2 = g.mul(C, Ts)
-        C2.set_data_type(_cudnn.data_type.FLOAT)
-        G = g.gelu_approx_tanh(C2)
-        G.set_data_type(_cudnn.data_type.FLOAT)
-        Dt = g.mul(G, Tsd)
-        Dt.set_output(True).set_data_type(_cudnn.data_type.FP8_E4M3)
-        g.validate()
-        g.build_operation_graph()
-        g.create_execution_plans([_cudnn.heur_mode.A, _cudnn.heur_mode.FALLBACK])
-        g.check_support()
-        g.build_plans(_cudnn.build_plan_policy.ALL)
-        ws_sz = max(int(g.get_workspace_size()), 1)
-        ws = _cudnn_ensure_ws(ctx, ws_sz, z_sorted.device)
-        best_p = 0
-        n_plans = g.get_execution_plan_count()
-        if n_plans > 1 and not torch.cuda.is_current_stream_capturing():
-            vmap0 = {Tz: z3, Tw: wu, Tft: first_tok_e, Ts: sc_up, Tsd: sc_hd, Dt: h_fp8.unsqueeze(0)}
-            _cudnn.set_stream(ctx["handle"], stream.cuda_stream)
-            best_ms = 1e30
-            e0 = torch.cuda.Event(enable_timing=True)
-            e1 = torch.cuda.Event(enable_timing=True)
-            for pi in range(min(n_plans, 10)):
-                try:
-                    g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e0.record(stream)
-                    for _ in range(3):
-                        g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e1.record(stream)
-                    e1.synchronize()
-                    ms = e0.elapsed_time(e1)
-                    if ms < best_ms:
-                        best_ms = ms
-                        best_p = pi
-                except Exception:
-                    pass
-        up_entry = (g, Tz, Tw, Tft, Ts, Tsd, Dt, ws_sz, best_p)
-        ctx["moe_up"][key] = up_entry
-
-    dn_entry = ctx["moe_dn"].get(key)
-    if dn_entry is None:
-        h3 = h_fp8.unsqueeze(0)
-        wd = w_dn_t.transpose(1, 2)
-        g = _cudnn.pygraph(
-            io_data_type=_cudnn.data_type.FP8_E4M3,
-            intermediate_data_type=_cudnn.data_type.FLOAT,
-            compute_data_type=_cudnn.data_type.FLOAT,
-        )
-        Th = g.tensor_like(h3)
-        Twd = g.tensor_like(wd)
-        Tft = g.tensor_like(first_tok_e)
-        Ts = g.tensor_like(sc_dn)
-        C = g.moe_grouped_matmul(
-            token=Th, weight=Twd, first_token_offset=Tft,
-            mode=_cudnn.moe_grouped_matmul_mode.NONE,
-            compute_data_type=_cudnn.data_type.FLOAT,
-        )
-        C.set_data_type(_cudnn.data_type.FLOAT)
-        Yt = g.mul(C, Ts)
-        Yt.set_output(True).set_data_type(_cudnn.data_type.BFLOAT16)
-        g.validate()
-        g.build_operation_graph()
-        g.create_execution_plans([_cudnn.heur_mode.A, _cudnn.heur_mode.FALLBACK])
-        g.check_support()
-        g.build_plans(_cudnn.build_plan_policy.ALL)
-        ws_sz = max(int(g.get_workspace_size()), 1)
-        ws = _cudnn_ensure_ws(ctx, ws_sz, z_sorted.device)
-        best_p = 0
-        n_plans = g.get_execution_plan_count()
-        if n_plans > 1 and not torch.cuda.is_current_stream_capturing():
-            vmap0 = {Th: h3, Twd: wd, Tft: first_tok_e, Ts: sc_dn, Yt: y_bf16.unsqueeze(0)}
-            _cudnn.set_stream(ctx["handle"], stream.cuda_stream)
-            best_ms = 1e30
-            e0 = torch.cuda.Event(enable_timing=True)
-            e1 = torch.cuda.Event(enable_timing=True)
-            for pi in range(min(n_plans, 10)):
-                try:
-                    g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e0.record(stream)
-                    for _ in range(3):
-                        g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e1.record(stream)
-                    e1.synchronize()
-                    ms = e0.elapsed_time(e1)
-                    if ms < best_ms:
-                        best_ms = ms
-                        best_p = pi
-                except Exception:
-                    pass
-        dn_entry = (g, Th, Twd, Tft, Ts, Yt, ws_sz, best_p)
-        ctx["moe_dn"][key] = dn_entry
-
-    g_up, Tz, Tw, Tft_u, Ts_u, Tsd_u, Dt_u, ws_u, p_up = up_entry
-    g_dn, Th, Twd, Tft_d, Ts_d, Yt_d, ws_d, p_dn = dn_entry
-    ws = _cudnn_ensure_ws(ctx, max(ws_u, ws_d), z_sorted.device)
-    _cudnn.set_stream(ctx["handle"], stream.cuda_stream)
-    g_up.execute_plan_at_index(
-        {Tz: z_sorted.unsqueeze(0), Tw: w_up_t.transpose(1, 2), Tft_u: first_tok_e, Ts_u: sc_up, Tsd_u: sc_hd, Dt_u: h_fp8.unsqueeze(0)},
-        ws, p_up, handle=ctx["handle"],
-    )
-    g_dn.execute_plan_at_index(
-        {Th: h_fp8.unsqueeze(0), Twd: w_dn_t.transpose(1, 2), Tft_d: first_tok_e, Ts_d: sc_dn, Yt_d: y_bf16.unsqueeze(0)},
-        ws, p_dn, handle=ctx["handle"],
-    )
-
-
-def _cudnn_moe_up_only_fp8(ctx, z_sorted, w_up_t, first_tok_e, sc_up, sc_hd, h_fp8, stream):
-    tot, d = z_sorted.shape
-    E, ffn, _ = w_up_t.shape
-    key = (tot, E, ffn, d)
-    up_entry = ctx["moe_up"].get(key)
-    if up_entry is None:
-        z3 = z_sorted.unsqueeze(0)
-        wu = w_up_t.transpose(1, 2)
-        g = _cudnn.pygraph(
-            io_data_type=_cudnn.data_type.FP8_E4M3,
-            intermediate_data_type=_cudnn.data_type.FLOAT,
-            compute_data_type=_cudnn.data_type.FLOAT,
-        )
-        Tz = g.tensor_like(z3)
-        Tw = g.tensor_like(wu)
-        Tft = g.tensor_like(first_tok_e)
-        Ts = g.tensor_like(sc_up)
-        Tsd = g.tensor_like(sc_hd)
-        C = g.moe_grouped_matmul(
-            token=Tz, weight=Tw, first_token_offset=Tft,
-            mode=_cudnn.moe_grouped_matmul_mode.NONE,
-            compute_data_type=_cudnn.data_type.FLOAT,
-        )
-        C.set_data_type(_cudnn.data_type.FLOAT)
-        C2 = g.mul(C, Ts)
-        C2.set_data_type(_cudnn.data_type.FLOAT)
-        G = g.gelu_approx_tanh(C2)
-        G.set_data_type(_cudnn.data_type.FLOAT)
-        Dt = g.mul(G, Tsd)
-        Dt.set_output(True).set_data_type(_cudnn.data_type.FP8_E4M3)
-        g.validate()
-        g.build_operation_graph()
-        g.create_execution_plans([_cudnn.heur_mode.A, _cudnn.heur_mode.FALLBACK])
-        g.check_support()
-        g.build_plans(_cudnn.build_plan_policy.ALL)
-        ws_sz = max(int(g.get_workspace_size()), 1)
-        ws = _cudnn_ensure_ws(ctx, ws_sz, z_sorted.device)
-        best_p = 0
-        n_plans = g.get_execution_plan_count()
-        if n_plans > 1 and not torch.cuda.is_current_stream_capturing():
-            vmap0 = {Tz: z3, Tw: wu, Tft: first_tok_e, Ts: sc_up, Tsd: sc_hd, Dt: h_fp8.unsqueeze(0)}
-            _cudnn.set_stream(ctx["handle"], stream.cuda_stream)
-            best_ms = 1e30
-            e0 = torch.cuda.Event(enable_timing=True)
-            e1 = torch.cuda.Event(enable_timing=True)
-            for pi in range(min(n_plans, 10)):
-                try:
-                    g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e0.record(stream)
-                    for _ in range(3):
-                        g.execute_plan_at_index(vmap0, ws, pi, handle=ctx["handle"])
-                    e1.record(stream)
-                    e1.synchronize()
-                    ms = e0.elapsed_time(e1)
-                    if ms < best_ms:
-                        best_ms = ms
-                        best_p = pi
-                except Exception:
-                    pass
-        up_entry = (g, Tz, Tw, Tft, Ts, Tsd, Dt, ws_sz, best_p)
-        ctx["moe_up"][key] = up_entry
-    g_up, Tz, Tw, Tft_u, Ts_u, Tsd_u, Dt_u, ws_u, p_up = up_entry
-    ws = _cudnn_ensure_ws(ctx, ws_u, z_sorted.device)
-    _cudnn.set_stream(ctx["handle"], stream.cuda_stream)
-    g_up.execute_plan_at_index(
-        {Tz: z_sorted.unsqueeze(0), Tw: w_up_t.transpose(1, 2), Tft_u: first_tok_e, Ts_u: sc_up, Tsd_u: sc_hd, Dt_u: h_fp8.unsqueeze(0)},
-        ws, p_up, handle=ctx["handle"],
-    )
 
 
 def _supports_tma(device: torch.device) -> bool:
@@ -401,125 +89,6 @@ if triton is not None:
     _CONFIGS = [triton.Config({"BLOCK_M": m, "BLOCK_N": n}, num_warps=w, num_stages=s)
                 for m, n, w, s in ((128, 64, 8, 3), (128, 64, 4, 3), (64, 64, 4, 3), (128, 128, 8, 2), (64, 128, 4, 2), (128, 32, 4, 3),
                                    (128, 64, 8, 4), (128, 32, 8, 4), (256, 64, 8, 3), (256, 32, 8, 3), (64, 32, 4, 4))]
-
-    @triton.jit
-    def _tiled_self_attention(Q, K, V, O, rows,
-                              sqr, sqh, skr, skh, svr, svh, sor, soh,
-                              HEADS: tl.constexpr, SQ: tl.constexpr, W: tl.constexpr,
-                              D0: tl.constexpr, D1: tl.constexpr,
-                              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-        pid_all = tl.program_id(0)
-        h = pid_all % HEADS
-        pid = pid_all // HEADS
-        m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-        row_ok = m < rows
-        token = m // SQ
-        lo = tl.maximum(token - (W - 1), 0) * SQ
-        hi = (token + 1) * SQ
-        t0 = (pid * BLOCK_M) // SQ
-        t1 = tl.minimum(((pid + 1) * BLOCK_M - 1) // SQ, (rows - 1) // SQ)
-        kv_lo = tl.maximum(t0 - (W - 1), 0) * SQ
-        kv_hi = (t1 + 1) * SQ
-        inner_lo = tl.maximum(t1 - (W - 1), 0) * SQ
-        inner_hi = (t0 + 1) * SQ
-        d0 = tl.arange(0, D0)
-        q0 = tl.load(Q + m[:, None].to(tl.int64) * sqr + h * sqh + d0[None, :], mask=row_ok[:, None], other=0.0)
-        q0 = (q0.to(tl.float32) * 1.4426950408889634).to(Q.dtype.element_ty)
-        acc0 = tl.zeros((BLOCK_M, D0), dtype=tl.float32)
-        if D1 > 0:
-            d1 = D0 + tl.arange(0, D1)
-            q1 = tl.load(Q + m[:, None].to(tl.int64) * sqr + h * sqh + d1[None, :], mask=row_ok[:, None], other=0.0)
-            q1 = (q1.to(tl.float32) * 1.4426950408889634).to(Q.dtype.element_ty)
-            acc1 = tl.zeros((BLOCK_M, D1), dtype=tl.float32)
-        m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
-        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
-        for start in range(kv_lo, kv_hi, BLOCK_N):
-            n = start + tl.arange(0, BLOCK_N)
-            n_ok = n < kv_hi
-            n64 = n.to(tl.int64)
-            k0 = tl.load(K + n64[:, None] * skr + h * skh + d0[None, :], mask=n_ok[:, None], other=0.0)
-            s = tl.dot(q0, tl.trans(k0))
-            if D1 > 0:
-                k1 = tl.load(K + n64[:, None] * skr + h * skh + d1[None, :], mask=n_ok[:, None], other=0.0)
-                s = tl.dot(q1, tl.trans(k1), s)
-            if (start < inner_lo) | (start + BLOCK_N > inner_hi):
-                allowed = (n[None, :] >= lo[:, None]) & (n[None, :] < hi[:, None])
-                s = tl.where(allowed, s, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(s, 1))
-            m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
-            p = tl.math.exp2(s - m_use[:, None])
-            alpha = tl.math.exp2(m_i - m_use)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            p = p.to(V.dtype.element_ty)
-            v0 = tl.load(V + n64[:, None] * svr + h * svh + d0[None, :], mask=n_ok[:, None], other=0.0)
-            acc0 = tl.dot(p, v0, acc0 * alpha[:, None])
-            if D1 > 0:
-                v1 = tl.load(V + n64[:, None] * svr + h * svh + d1[None, :], mask=n_ok[:, None], other=0.0)
-                acc1 = tl.dot(p, v1, acc1 * alpha[:, None])
-            m_i = m_new
-        inv = tl.where(l_i > 0, 1.0 / l_i, 0.0)
-        out = O + m[:, None].to(tl.int64) * sor + h * soh
-        tl.store(out + d0[None, :], (acc0 * inv[:, None]).to(O.dtype.element_ty), mask=row_ok[:, None])
-        if D1 > 0:
-            tl.store(out + d1[None, :], (acc1 * inv[:, None]).to(O.dtype.element_ty), mask=row_ok[:, None])
-
-    @triton.autotune(configs=_CONFIGS, key=["Sq", "Sk", "D0", "D1", "rows_bucket"])
-    @triton.jit
-    def _tiled_window_attention(Q, K, V, O, First, Last, rows, Sq, Sk, rows_bucket,
-                                sqr, sqh, skr, skh, svr, svh, sor, soh,
-                                HEADS: tl.constexpr, D0: tl.constexpr, D1: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-        pid_all = tl.program_id(0)
-        h = pid_all % HEADS
-        pid = pid_all // HEADS
-        m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-        row_ok = m < rows
-        token = tl.where(row_ok, m // Sq, 0)
-        first = tl.load(First + token, mask=row_ok, other=0)
-        last = tl.load(Last + token, mask=row_ok, other=-1)
-        lo = first * Sk
-        hi = tl.where(last >= first, (last + 1) * Sk, lo)  # empty rows (last < 0): no key
-        kv_lo = tl.min(tl.where(hi > lo, lo, 2147483647), 0)
-        kv_hi = tl.max(hi, 0)
-        d0 = tl.arange(0, D0)
-        q0 = tl.load(Q + m[:, None].to(tl.int64) * sqr + h * sqh + d0[None, :], mask=row_ok[:, None], other=0.0)
-        q0 = (q0.to(tl.float32) * 1.4426950408889634).to(Q.dtype.element_ty)
-        acc0 = tl.zeros((BLOCK_M, D0), dtype=tl.float32)
-        if D1 > 0:
-            d1 = D0 + tl.arange(0, D1)
-            q1 = tl.load(Q + m[:, None].to(tl.int64) * sqr + h * sqh + d1[None, :], mask=row_ok[:, None], other=0.0)
-            q1 = (q1.to(tl.float32) * 1.4426950408889634).to(Q.dtype.element_ty)
-            acc1 = tl.zeros((BLOCK_M, D1), dtype=tl.float32)
-        m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
-        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
-        for start in range(kv_lo, kv_hi, BLOCK_N):
-            n = start + tl.arange(0, BLOCK_N)
-            n_ok = n < kv_hi
-            n64 = n.to(tl.int64)
-            k0 = tl.load(K + n64[None, :] * skr + h * skh + d0[:, None], mask=n_ok[None, :], other=0.0)
-            s = tl.dot(q0, k0)
-            if D1 > 0:
-                k1 = tl.load(K + n64[None, :] * skr + h * skh + d1[:, None], mask=n_ok[None, :], other=0.0)
-                s = tl.dot(q1, k1, s)
-            allowed = (n[None, :] >= lo[:, None]) & (n[None, :] < hi[:, None])
-            s = tl.where(allowed, s, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(s, 1))
-            m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
-            p = tl.math.exp2(s - m_use[:, None])
-            alpha = tl.math.exp2(m_i - m_use)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            p = p.to(V.dtype.element_ty)
-            v0 = tl.load(V + n64[:, None] * svr + h * svh + d0[None, :], mask=n_ok[:, None], other=0.0)
-            acc0 = tl.dot(p, v0, acc0 * alpha[:, None])
-            if D1 > 0:
-                v1 = tl.load(V + n64[:, None] * svr + h * svh + d1[None, :], mask=n_ok[:, None], other=0.0)
-                acc1 = tl.dot(p, v1, acc1 * alpha[:, None])
-            m_i = m_new
-        inv = tl.where(l_i > 0, 1.0 / l_i, 0.0)
-        out = O + m[:, None].to(tl.int64) * sor + h * soh
-        tl.store(out + d0[None, :], (acc0 * inv[:, None]).to(O.dtype.element_ty), mask=row_ok[:, None])
-        if D1 > 0:
-            tl.store(out + d1[None, :], (acc1 * inv[:, None]).to(O.dtype.element_ty), mask=row_ok[:, None])
-
 
     @triton.jit
     def _tiled_self_attention_fp8_tma(Q_d64, Q_d32, KV_d64, KV_d32, O_d64, O_d32, Scale, rows,
@@ -907,28 +476,6 @@ def tiled_window_attention_fp8_qkv_into(query, keys, values, out_fp8, exp_scale,
 
 
 
-def _expert_weights(ffn, dtype):
-    """``ffn``'s expert and dense FFN weights in ``dtype``, contiguous, cast once (static at inference).
-    Keyed by the parameters' identity and version, so a token-parallel replica (a deep copy)
-    never reuses the original's device copies."""
-
-    versions = (
-        id(ffn.expert_up), ffn.expert_up._version, id(ffn.expert_down), ffn.expert_down._version,
-        id(ffn.up.weight), ffn.up.weight._version, id(ffn.down.weight), ffn.down.weight._version,
-        dtype)
-    if ffn.__dict__.get("_fast_weights_version") != versions:
-        up = ffn.expert_up.detach().to(dtype).contiguous()
-        down = ffn.expert_down.detach().to(dtype).contiguous()
-        up_t = up.transpose(1, 2).contiguous()
-        down_t = down.transpose(1, 2).contiguous()
-        dense_up = ffn.up.weight.detach().to(dtype).contiguous()
-        dense_dn = ffn.down.weight.detach().to(dtype).contiguous()
-        ffn.__dict__["_fast_weights"] = (up, down, up_t, down_t, dense_up, dense_dn)
-        ffn.__dict__["_fast_weights_version"] = versions
-    return ffn.__dict__["_fast_weights"]
-
-
-
 def _block_fast_cache_fp8(block, state, memory_state, dtype, want_fp8: bool = False):
     key = (
         id(state), state._version,
@@ -941,7 +488,7 @@ def _block_fast_cache_fp8(block, state, memory_state, dtype, want_fp8: bool = Fa
     if block.__dict__.get("_fast_block_fp8_key") == key:
         return block.__dict__["_fast_block_fp8_cache"]
     ffn = block.ffn
-    up, down, up_t, down_t, dense_up, dense_dn = _expert_weights(ffn, dtype)
+    up = down = up_t = down_t = dense_up = dense_dn = None
     self_shift = block.self_state_map(state).detach().to(dtype).contiguous()
     ffn_shift = block.ffn_state_map(state).detach().to(dtype).contiguous()
     shift_logits = ffn.state_router(unit_rms(ffn_shift).to(ffn.state_router.weight.dtype)).detach().float().contiguous()
@@ -989,16 +536,7 @@ def _block_fast_cache_fp8(block, state, memory_state, dtype, want_fp8: bool = Fa
         # 4-byte offset into a packed [E] vector fails on sm90 with CUBLAS_STATUS_NOT_SUPPORTED.
         c["up_t_sc_rows"] = torch.nn.functional.pad(c["up_t_sc"][:, None], (0, 63)).contiguous()
         c["dn_t_sc_rows"] = torch.nn.functional.pad(c["dn_t_sc"][:, None], (0, 63)).contiguous()
-        # Uniform per-tensor quantized expert weights & folded scalar scales for cuDNN 9 grouped MoE + dense GELU
-        c["dense_up_sc_ab"] = (c["dense_up_sc"] * 0.125).reshape(1, 1, 1).contiguous()
-        up_raw = ffn.expert_up.detach().float().transpose(1, 2)
-        up_u_sc = (up_raw.abs().amax() / 448.0).clamp(min=1e-12)
-        c["up_t_fp8_u"] = (up_raw / up_u_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-        c["up_u_sc_ab"] = (up_u_sc * 0.125).reshape(1, 1, 1).contiguous()
-        dn_raw = ffn.expert_down.detach().float().transpose(1, 2)
-        dn_u_sc = (dn_raw.abs().amax() / 448.0).clamp(min=1e-12)
-        c["dn_t_fp8_u"] = (dn_raw / dn_u_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-        c["dn_u_sc_ab"] = (dn_u_sc * 0.25).reshape(1, 1, 1).contiguous()
+
         if memory_state is not None:
             c["cross_scale_exp"] = c["cross_scale"].exp().contiguous()
             c["cross_q_fp8"], c["cross_q_sc"] = _quantize_weight_tensor_fp8(block.cross_attn.query.weight)
@@ -1113,7 +651,7 @@ def run_fast_blocks_fp8(blocks, x, state, layout, memory=None, memory_state=None
 
     caches = [_block_fast_cache_fp8(b, state, memory_state if has_mem else None, dtype, want_fp8=True) for b in blocks]
     n_blocks = len(caches)
-    ffn_dim = caches[0]["dense_up"].shape[0]
+    ffn_dim = caches[0]["dense_up_fp8"].shape[0]
     ws = _get_fp8_workspace(device, rows, width, ffn_dim, mem_rows, dtype)
 
     buf_norm_fp8 = ws["buf_norm_fp8"][:rows]
@@ -1152,8 +690,6 @@ def run_fast_blocks_fp8(blocks, x, state, layout, memory=None, memory_state=None
     dummy_c = buf_proj
     moe_nstreams = 2
     can_overlap_gather = not torch.cuda.is_current_stream_capturing()
-    cudnn_ctx = _get_cudnn_ctx(device)
-    sc_hd_3d = sc_hd.view(1, 1, 1)
     main_s = torch.cuda.current_stream(device)
     aux_s = ws["aux_stream"]
     ev_router = ws["ev_router"]
@@ -1233,115 +769,48 @@ def run_fast_blocks_fp8(blocks, x, state, layout, memory=None, memory_state=None
                 buf_z_fp8, buf_chosen, buf_weights, c["norm_ffn_eps"], inv_act, Sq, False, use_pdl,
             )
 
-        use_cudnn_moe = (cudnn_ctx is not None) and (rows <= 65536 or torch.cuda.is_current_stream_capturing())
-        if use_cudnn_moe:
-            if can_overlap_gather:
-                ev_router.record(main_s)
-                with torch.cuda.stream(aux_s):
-                    aux_s.wait_event(ev_router)
-                    ops.dispatch_meta_e8_cuda(buf_chosen.reshape(-1), buf_cu9, buf_order, buf_inv_order, use_pdl)
-                    ops.moe_gather_fp8(buf_z_fp8, buf_order, buf_z_sorted_fp8, 2, use_pdl)
-                    ev_gather.record(aux_s)
-                _cudnn_dense_up_gelu_fp8(cudnn_ctx, buf_z_fp8, c["dense_up_fp8"], c["dense_up_sc_ab"], sc_hd_3d, buf_dh_fp8, main_s)
-                ops.cublaslt_fp8_gemm_s(
-                    buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
-                    x, sc_hd, x, False, False, True, fast_accum,
-                )
-                main_s.wait_event(ev_gather)
-            else:
-                ops.dispatch_meta_e8_cuda(buf_chosen.reshape(-1), buf_cu9, buf_order, buf_inv_order, use_pdl)
-                ops.moe_gather_fp8(buf_z_fp8, buf_order, buf_z_sorted_fp8, 2, use_pdl)
-                _cudnn_dense_up_gelu_fp8(cudnn_ctx, buf_z_fp8, c["dense_up_fp8"], c["dense_up_sc_ab"], sc_hd_3d, buf_dh_fp8, main_s)
-                ops.cublaslt_fp8_gemm_s(
-                    buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
-                    x, sc_hd, x, False, False, True, fast_accum,
-                )
-            _cudnn_moe_ffn_fp8(
-                cudnn_ctx, buf_z_sorted_fp8, c["up_t_fp8_u"], c["dn_t_fp8_u"],
-                buf_cu9[:8].view(8, 1, 1), c["up_u_sc_ab"], sc_hd_3d, c["dn_u_sc_ab"],
-                buf_moe_h_fp8, buf_y_sorted, main_s,
-            )
-        elif cudnn_ctx is not None:
-            host_offs = _host_offs(8)
-            if can_overlap_gather:
-                ev_router.record(main_s)
-                with torch.cuda.stream(aux_s):
-                    aux_s.wait_event(ev_router)
-                    ops.dispatch_meta_e8_cuda(buf_chosen.reshape(-1), buf_cu9, buf_order, buf_inv_order, use_pdl)
-                    host_offs.copy_(buf_cu9[1:], non_blocking=True)
-                    ev_offs.record(aux_s)
-                    ops.moe_gather_fp8(buf_z_fp8, buf_order, buf_z_sorted_fp8, 2, use_pdl)
-                    ev_gather.record(aux_s)
-                _cudnn_dense_up_gelu_fp8(cudnn_ctx, buf_z_fp8, c["dense_up_fp8"], c["dense_up_sc_ab"], sc_hd_3d, buf_dh_fp8, main_s)
-                ops.cublaslt_fp8_gemm_s(
-                    buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
-                    x, sc_hd, x, False, False, True, fast_accum,
-                )
-                main_s.wait_event(ev_gather)
-            else:
-                ops.dispatch_meta_e8_cuda(buf_chosen.reshape(-1), buf_cu9, buf_order, buf_inv_order, use_pdl)
-                host_offs.copy_(buf_cu9[1:], non_blocking=True)
-                ev_offs.record(main_s)
-                ops.moe_gather_fp8(buf_z_fp8, buf_order, buf_z_sorted_fp8, 2, use_pdl)
-                _cudnn_dense_up_gelu_fp8(cudnn_ctx, buf_z_fp8, c["dense_up_fp8"], c["dense_up_sc_ab"], sc_hd_3d, buf_dh_fp8, main_s)
-                ops.cublaslt_fp8_gemm_s(
-                    buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
-                    x, sc_hd, x, False, False, True, fast_accum,
-                )
-            _cudnn_moe_up_only_fp8(
-                cudnn_ctx, buf_z_sorted_fp8, c["up_t_fp8_u"],
-                buf_cu9[:8].view(8, 1, 1), c["up_u_sc_ab"], sc_hd_3d,
-                buf_moe_h_fp8, main_s,
-            )
-            ev_offs.synchronize()
-            ops.moe_cublaslt_dn_fp8_s(
-                buf_moe_h_fp8, sc_ha,
-                c["dn_t_fp8"], c["dn_t_sc_rows"],
-                buf_y_sorted, host_offs.tolist(), moe_nstreams, fast_accum,
-            )
-        else:
-            host_offs = _host_offs(8)
-            if can_overlap_gather:
-                ev_router.record(main_s)
-                with torch.cuda.stream(aux_s):
-                    aux_s.wait_event(ev_router)
-                    ops.dispatch_meta_e8_cuda(buf_chosen.reshape(-1), buf_offs, buf_order, buf_inv_order, use_pdl)
-                    host_offs.copy_(buf_offs, non_blocking=True)
-                    ev_offs.record(aux_s)
-                    ops.moe_gather_fp8(buf_z_fp8, buf_order, buf_z_sorted_fp8, 2, use_pdl)
-                    ev_gather.record(aux_s)
-                ops.cublaslt_fp8_gemm_s(
-                    buf_z_fp8, c["dense_up_fp8"], sc_act, c["dense_up_sc"],
-                    buf_dh_fp8, sc_hd, dummy_c, True, True, False, fast_accum,
-                )
-                ops.cublaslt_fp8_gemm_s(
-                    buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
-                    x, sc_hd, x, False, False, True, fast_accum,
-                )
-                main_s.wait_event(ev_gather)
-                ev_offs.synchronize()
-            else:
+        host_offs = _host_offs(8)
+        if can_overlap_gather:
+            ev_router.record(main_s)
+            with torch.cuda.stream(aux_s):
+                aux_s.wait_event(ev_router)
                 ops.dispatch_meta_e8_cuda(buf_chosen.reshape(-1), buf_offs, buf_order, buf_inv_order, use_pdl)
                 host_offs.copy_(buf_offs, non_blocking=True)
-                ev_offs.record(main_s)
+                ev_offs.record(aux_s)
                 ops.moe_gather_fp8(buf_z_fp8, buf_order, buf_z_sorted_fp8, 2, use_pdl)
-                ops.cublaslt_fp8_gemm_s(
-                    buf_z_fp8, c["dense_up_fp8"], sc_act, c["dense_up_sc"],
-                    buf_dh_fp8, sc_hd, dummy_c, True, True, False, fast_accum,
-                )
-                ops.cublaslt_fp8_gemm_s(
-                    buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
-                    x, sc_hd, x, False, False, True, fast_accum,
-                )
-                ev_offs.synchronize()
-
-            ops.moe_cublaslt_ffn_fp8_s(
-                buf_z_sorted_fp8, sc_act,
-                c["up_t_fp8"], c["up_t_sc_rows"],
-                c["dn_t_fp8"], c["dn_t_sc_rows"],
-                sc_hd, sc_ha,
-                buf_moe_h_fp8, buf_y_sorted, host_offs.tolist(), moe_nstreams, fast_accum,
+                ev_gather.record(aux_s)
+            ops.cublaslt_fp8_gemm_s(
+                buf_z_fp8, c["dense_up_fp8"], sc_act, c["dense_up_sc"],
+                buf_dh_fp8, sc_hd, dummy_c, True, True, False, fast_accum,
             )
+            ops.cublaslt_fp8_gemm_s(
+                buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
+                x, sc_hd, x, False, False, True, fast_accum,
+            )
+            main_s.wait_event(ev_gather)
+            ev_offs.synchronize()
+        else:
+            ops.dispatch_meta_e8_cuda(buf_chosen.reshape(-1), buf_offs, buf_order, buf_inv_order, use_pdl)
+            host_offs.copy_(buf_offs, non_blocking=True)
+            ev_offs.record(main_s)
+            ops.moe_gather_fp8(buf_z_fp8, buf_order, buf_z_sorted_fp8, 2, use_pdl)
+            ops.cublaslt_fp8_gemm_s(
+                buf_z_fp8, c["dense_up_fp8"], sc_act, c["dense_up_sc"],
+                buf_dh_fp8, sc_hd, dummy_c, True, True, False, fast_accum,
+            )
+            ops.cublaslt_fp8_gemm_s(
+                buf_dh_fp8, c["dense_dn_fp8"], sc_ha, c["dense_dn_sc"],
+                x, sc_hd, x, False, False, True, fast_accum,
+            )
+            ev_offs.synchronize()
+
+        ops.moe_cublaslt_ffn_fp8_s(
+            buf_z_sorted_fp8, sc_act,
+            c["up_t_fp8"], c["up_t_sc_rows"],
+            c["dn_t_fp8"], c["dn_t_sc_rows"],
+            sc_hd, sc_ha,
+            buf_moe_h_fp8, buf_y_sorted, host_offs.tolist(), moe_nstreams, fast_accum,
+        )
 
         if idx + 1 < n_blocks:
             nc = caches[idx + 1]
@@ -1350,7 +819,7 @@ def run_fast_blocks_fp8(blocks, x, state, layout, memory=None, memory_state=None
                 nc["norm_self_w"], nc["self_shift"], x, buf_norm_fp8, nc["norm_self_eps"], inv_act, Sq, False, use_pdl,
             )
         else:
-            ops.moe_combine_add_bf16(
+            get_bf16_ops().moe_combine_add_bf16(
                 buf_y_sorted, buf_inv_order, buf_weights, x, x, x, False, use_pdl,
             )
     return x

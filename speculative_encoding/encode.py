@@ -968,39 +968,21 @@ class KVWriter:
                     use_fp8_kv = False
             if use_fp8_kv:
                 use_pdl = fp8_pdl(states.device)
+                fp8_fast_accum = torch.cuda.get_device_capability(states.device)[0] >= 10
                 n_out = int(w_fused.shape[-1])
                 step = min(int(write_chunk), 4096)
                 st_c = states.to(dtype).contiguous()
                 k_norm = self.stacked["k_norm"]
                 k_norm_bf16 = k_norm.to(torch.bfloat16).contiguous() if k_norm is not None else None
-                has_knorm = k_norm_bf16 is not None
-                has_bias = folded["bias_r"] is not None
-                use_fast_epi = (head_dim == 128 and folded["r_dim"] % 8 == 0 and out.dtype == torch.bfloat16)
 
                 def _run_fp8_epi(p_in, c_in, s_in, h_off):
-                    if use_fast_epi:
-                        dummy_t = p_in
-                        fp8_ops.kv_epilogue_rope_store_bf16(
-                            p_in, c_in, s_in,
-                            k_norm_bf16 if has_knorm else dummy_t,
-                            folded["bias_r"] if has_bias else dummy_t,
-                            folded["bias_k"] if has_bias else dummy_t,
-                            folded["bias_v"] if has_bias else dummy_t,
-                            folded["perp_sq"] if has_bias else dummy_t,
-                            out,
-                            int(h_off), int(kv_heads), int(head_dim), int(folded["r_dim"]), int(folded["target_width"]),
-                            float(self.stacked["eps"]),
-                            float(self.stacked["k_eps"]) if self.stacked["k_eps"] is not None else 1e-6,
-                            has_knorm, has_bias, use_pdl,
-                        )
-                    else:
-                        kv_epilogue_rope_store(
-                            p_in, c_in, s_in, out, h_off, kv_heads, head_dim,
-                            folded["r_dim"], folded["target_width"], self.stacked["eps"],
-                            k_norm=k_norm_bf16, eps_k=self.stacked["k_eps"],
-                            bias_r=folded["bias_r"], bias_k=folded["bias_k"],
-                            bias_v=folded["bias_v"], perp_sq=folded["perp_sq"],
-                        )
+                    kv_epilogue_rope_store(
+                        p_in, c_in, s_in, out, h_off, kv_heads, head_dim,
+                        folded["r_dim"], folded["target_width"], self.stacked["eps"],
+                        k_norm=k_norm_bf16, eps_k=self.stacked["k_eps"],
+                        bias_r=folded["bias_r"], bias_k=folded["bias_k"],
+                        bias_v=folded["bias_v"], perp_sq=folded["perp_sq"],
+                    )
 
                 if T <= step or torch.cuda.is_current_stream_capturing():
                     u_fp8 = torch.empty((L, T, 768), device=states.device, dtype=torch.float8_e4m3fn)
@@ -1009,7 +991,7 @@ class KVWriter:
                     )
                     proj = torch.empty((L, T, n_out), device=states.device, dtype=dtype)
                     fp8_ops.cublaslt_fp8_bmm_s(
-                        u_fp8, folded["w_fused_fp8"], folded["u_sc_fp8"], folded["w_fused_sc"], proj, True
+                        u_fp8, folded["w_fused_fp8"], folded["u_sc_fp8"], folded["w_fused_sc"], proj, fp8_fast_accum
                     )
                     _run_fp8_epi(proj, cos_all, sin_all, H)
                     return out
@@ -1031,13 +1013,13 @@ class KVWriter:
                     slot = ci & 1
                     if ci >= 2:
                         main_stream.wait_event(evs_done[slot])
-                    u_cur = u_buf if t_cur == step else torch.empty((L, t_cur, 768), device=states.device, dtype=torch.float8_e4m3fn)
-                    proj_cur = proj_bufs[slot] if t_cur == step else torch.empty((L, t_cur, n_out), device=states.device, dtype=dtype)
+                    u_cur = u_buf if t_cur == step else u_buf.view(-1)[: L * t_cur * 768].view(L, t_cur, 768)
+                    proj_cur = proj_bufs[slot] if t_cur == step else proj_bufs[slot].view(-1)[: L * t_cur * n_out].view(L, t_cur, n_out)
                     fp8_ops.depth_readout_unit_rms_fp8_s(
                         st_c[first:last], folded["readout"], u_cur, folded["head_eps"], 32.0, use_pdl
                     )
                     fp8_ops.cublaslt_fp8_bmm_s(
-                        u_cur, folded["w_fused_fp8"], folded["u_sc_fp8"], folded["w_fused_sc"], proj_cur, True
+                        u_cur, folded["w_fused_fp8"], folded["u_sc_fp8"], folded["w_fused_sc"], proj_cur, fp8_fast_accum
                     )
                     evs_proj[slot].record(main_stream)
                     with torch.cuda.stream(epi_stream):

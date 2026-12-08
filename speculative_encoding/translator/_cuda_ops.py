@@ -86,19 +86,6 @@ void moe_cublaslt_ffn_bf16(
     torch::Tensor y_sorted,
     std::vector<int64_t> ends,
     int64_t nstreams);
-void moe_cublaslt_ffn_with_dense_bf16(
-    torch::Tensor z_sorted,
-    torch::Tensor up_t,
-    torch::Tensor down_t,
-    torch::Tensor y_sorted,
-    torch::Tensor z_dense,
-    torch::Tensor dense_up_t,
-    torch::Tensor dense_dn_t,
-    torch::Tensor dense_h,
-    torch::Tensor residual,
-    torch::Tensor dense_out,
-    std::vector<int64_t> ends,
-    int64_t nstreams);
 void moe_dispatch_e8_cuda(
     torch::Tensor keys,
     torch::Tensor offs_out,
@@ -156,14 +143,6 @@ void rope_tables_cuda(
     int64_t half_dim,
     double theta,
     bool use_pdl);
-void preshift_rmsnorm_d768_bf16(
-    torch::Tensor x,
-    torch::Tensor shift,
-    torch::Tensor weight,
-    torch::Tensor out,
-    double eps,
-    int64_t streams,
-    bool use_pdl);
 void residual_rmsnorm_shift_d768_bf16(
     torch::Tensor x,
     torch::Tensor add,
@@ -175,28 +154,6 @@ void residual_rmsnorm_shift_d768_bf16(
     int64_t streams,
     bool has_add,
     bool write_content,
-    bool use_pdl);
-void router_top2_bf16(
-    torch::Tensor logits,
-    torch::Tensor shift_logits,
-    torch::Tensor sel_bias,
-    torch::Tensor chosen_out,
-    torch::Tensor weights_out,
-    int64_t streams,
-    bool use_pdl);
-void residual_rmsnorm_shift_router_d768_bf16(
-    torch::Tensor x,
-    torch::Tensor add,
-    torch::Tensor norm_w,
-    torch::Tensor shift,
-    torch::Tensor router_w,
-    torch::Tensor shift_logits,
-    torch::Tensor sel_bias,
-    torch::Tensor out_z,
-    torch::Tensor chosen_out,
-    torch::Tensor weights_out,
-    double eps,
-    int64_t streams,
     bool use_pdl);
 """
 
@@ -665,146 +622,8 @@ __global__ void qknorm_rope_inplace_bf16_kernel(
 
 // Zero-division SMEM-cos kernel for self-attn Q and K (kind == 0, head_dim == 96, Sq == 8, H == 8):
 // 1 CTA per token: loads cos/sin[tok, 0..47] once into SMEM, 64 head-workers process 128 heads (2 passes: Q then K).
-__global__ void qknorm_rope_d96_self_qk_kernel(
-    __nv_bfloat16* __restrict__ buf,
-    const float* __restrict__ cos_tbl,
-    const float* __restrict__ sin_tbl,
-    const float* __restrict__ scale_tbl) {
-    SPECENC_PDL_WAIT();
-    __shared__ float smem_cos[48];
-    __shared__ float smem_sin[48];
-    __shared__ float smem_exp_scale[8];
-    int32_t tok = blockIdx.x;
-    int32_t tid = threadIdx.x;
-    if (tid < 12) {
-        reinterpret_cast<float4*>(smem_cos)[tid] = reinterpret_cast<const float4*>(cos_tbl + (int64_t)tok * 48)[tid];
-        reinterpret_cast<float4*>(smem_sin)[tid] = reinterpret_cast<const float4*>(sin_tbl + (int64_t)tok * 48)[tid];
-    } else if (tid < 20) {
-        int h = tid - 12;
-        smem_exp_scale[h] = expf(scale_tbl[h]);
-    }
-    __syncthreads();
-
-    int32_t lane = tid & 3;
-    int32_t worker = tid >> 2;  // 0..63 -> s = worker >> 3, h = worker & 7
-    int32_t s = worker >> 3;
-    int32_t h = worker & 7;
-    const float4* cptr = reinterpret_cast<const float4*>(smem_cos);
-    const float4* sptr = reinterpret_cast<const float4*>(smem_sin);
-    float4 c0 = cptr[lane],     s0 = sptr[lane];
-    float4 c1 = cptr[lane + 4], s1 = sptr[lane + 4];
-    float4 c2 = cptr[lane + 8], s2 = sptr[lane + 8];
-    const float* cf0 = &c0.x; const float* sf0 = &s0.x;
-    const float* cf1 = &c1.x; const float* sf1 = &s1.x;
-    const float* cf2 = &c2.x; const float* sf2 = &s2.x;
-    float q_scale = smem_exp_scale[h];
-    int64_t row = ((int64_t)tok << 3) + s;
-
-    #pragma unroll
-    for (int slot = 0; slot < 2; ++slot) {
-        int64_t base_u4 = (row * 3 + slot) * 96 + h * 12;
-        uint4* hptr = reinterpret_cast<uint4*>(buf) + base_u4;
-        uint4 v0 = hptr[lane], v1 = hptr[lane + 4], v2 = hptr[lane + 8];
-        __nv_bfloat162* b0 = reinterpret_cast<__nv_bfloat162*>(&v0);
-        __nv_bfloat162* b1 = reinterpret_cast<__nv_bfloat162*>(&v1);
-        __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&v2);
-        float2 f0[4], f1[4], f2[4];
-        float sum = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            f0[i] = __bfloat1622float2(b0[i]);
-            f1[i] = __bfloat1622float2(b1[i]);
-            f2[i] = __bfloat1622float2(b2[i]);
-            sum += f0[i].x * f0[i].x + f0[i].y * f0[i].y
-                 + f1[i].x * f1[i].x + f1[i].y * f1[i].y
-                 + f2[i].x * f2[i].x + f2[i].y * f2[i].y;
-        }
-        sum += __shfl_xor_sync(0xffffffff, sum, 2, 4);
-        sum += __shfl_xor_sync(0xffffffff, sum, 1, 4);
-        float inv = rsqrtf(fmaxf(sum, 1e-24f));
-        if (slot == 0) inv *= q_scale;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float e0 = f0[i].x * inv, o0 = f0[i].y * inv;
-            b0[i] = __float22bfloat162_rn(make_float2(e0 * cf0[i] - o0 * sf0[i], e0 * sf0[i] + o0 * cf0[i]));
-            float e1 = f1[i].x * inv, o1 = f1[i].y * inv;
-            b1[i] = __float22bfloat162_rn(make_float2(e1 * cf1[i] - o1 * sf1[i], e1 * sf1[i] + o1 * cf1[i]));
-            float e2 = f2[i].x * inv, o2 = f2[i].y * inv;
-            b2[i] = __float22bfloat162_rn(make_float2(e2 * cf2[i] - o2 * sf2[i], e2 * sf2[i] + o2 * cf2[i]));
-        }
-        hptr[lane] = v0; hptr[lane + 4] = v1; hptr[lane + 8] = v2;
-    }
-    SPECENC_PDL_TRIGGER();
-}
-
 // Zero-division SMEM-cos kernel for cross-attn Q (kind == 1, head_dim == 96, Sq == 8, H == 8):
 // 1 CTA per token: 64 head-workers process all 8 streams x 8 heads in 1 pass!
-__global__ void qknorm_rope_d96_cross_q_kernel(
-    __nv_bfloat16* __restrict__ buf,
-    const float* __restrict__ cos_tbl,
-    const float* __restrict__ sin_tbl,
-    const float* __restrict__ scale_tbl) {
-    SPECENC_PDL_WAIT();
-    __shared__ float smem_cos[48];
-    __shared__ float smem_sin[48];
-    __shared__ float smem_exp_scale[8];
-    int32_t tok = blockIdx.x;
-    int32_t tid = threadIdx.x;
-    if (tid < 12) {
-        reinterpret_cast<float4*>(smem_cos)[tid] = reinterpret_cast<const float4*>(cos_tbl + (int64_t)tok * 48)[tid];
-        reinterpret_cast<float4*>(smem_sin)[tid] = reinterpret_cast<const float4*>(sin_tbl + (int64_t)tok * 48)[tid];
-    } else if (tid < 20) {
-        int h = tid - 12;
-        smem_exp_scale[h] = expf(scale_tbl[h]);
-    }
-    __syncthreads();
-
-    int32_t lane = tid & 3;
-    int32_t worker = tid >> 2;
-    int32_t s = worker >> 3;
-    int32_t h = worker & 7;
-    const float4* cptr = reinterpret_cast<const float4*>(smem_cos);
-    const float4* sptr = reinterpret_cast<const float4*>(smem_sin);
-    float4 c0 = cptr[lane],     s0 = sptr[lane];
-    float4 c1 = cptr[lane + 4], s1 = sptr[lane + 4];
-    float4 c2 = cptr[lane + 8], s2 = sptr[lane + 8];
-    const float* cf0 = &c0.x; const float* sf0 = &s0.x;
-    const float* cf1 = &c1.x; const float* sf1 = &s1.x;
-    const float* cf2 = &c2.x; const float* sf2 = &s2.x;
-
-    int64_t row = ((int64_t)tok << 3) + s;
-    uint4* hptr = reinterpret_cast<uint4*>(buf) + row * 96 + h * 12;
-    uint4 v0 = hptr[lane], v1 = hptr[lane + 4], v2 = hptr[lane + 8];
-    __nv_bfloat162* b0 = reinterpret_cast<__nv_bfloat162*>(&v0);
-    __nv_bfloat162* b1 = reinterpret_cast<__nv_bfloat162*>(&v1);
-    __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&v2);
-    float2 f0[4], f1[4], f2[4];
-    float sum = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        f0[i] = __bfloat1622float2(b0[i]);
-        f1[i] = __bfloat1622float2(b1[i]);
-        f2[i] = __bfloat1622float2(b2[i]);
-        sum += f0[i].x * f0[i].x + f0[i].y * f0[i].y
-             + f1[i].x * f1[i].x + f1[i].y * f1[i].y
-             + f2[i].x * f2[i].x + f2[i].y * f2[i].y;
-    }
-    sum += __shfl_xor_sync(0xffffffff, sum, 2, 4);
-    sum += __shfl_xor_sync(0xffffffff, sum, 1, 4);
-    float inv = rsqrtf(fmaxf(sum, 1e-24f)) * smem_exp_scale[h];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float e0 = f0[i].x * inv, o0 = f0[i].y * inv;
-        b0[i] = __float22bfloat162_rn(make_float2(e0 * cf0[i] - o0 * sf0[i], e0 * sf0[i] + o0 * cf0[i]));
-        float e1 = f1[i].x * inv, o1 = f1[i].y * inv;
-        b1[i] = __float22bfloat162_rn(make_float2(e1 * cf1[i] - o1 * sf1[i], e1 * sf1[i] + o1 * cf1[i]));
-        float e2 = f2[i].x * inv, o2 = f2[i].y * inv;
-        b2[i] = __float22bfloat162_rn(make_float2(e2 * cf2[i] - o2 * sf2[i], e2 * sf2[i] + o2 * cf2[i]));
-    }
-    hptr[lane] = v0; hptr[lane + 4] = v1; hptr[lane + 8] = v2;
-    SPECENC_PDL_TRIGGER();
-}
-
 // Optimized cross-attn K QK-norm + RoPE (kind == 2, head_dim == 96):
 // 1 CTA per source token: 128 threads = 32 head-workers (4 threads/head) -> higher occupancy, 128-bit cos/sin SMEM loads.
 __global__ void qknorm_rope_d96_cross_k_kernel(
@@ -1279,172 +1098,6 @@ void depth_readout_unit_rms_bf16(
 
 // Vectorized 16-byte uint4 KV epilogue + K-norm + half-split RoPE + direct [L, 2, H+T, kv_heads, 128] store.
 // 64 threads (2 warps) per (l, t): 8 threads per KV head (8 BF16 = 1 uint4 per half), 100% 128-bit coalesced!
-template <bool HAS_KNORM, bool HAS_BIAS>
-__global__ void kv_epilogue_rope_store_d128_kernel(
-    const __nv_bfloat16* __restrict__ proj,
-    const float* __restrict__ cos_tbl,
-    const float* __restrict__ sin_tbl,
-    const __nv_bfloat16* __restrict__ k_norm,
-    const float* __restrict__ bias_r,
-    const float* __restrict__ bias_k,
-    const float* __restrict__ bias_v,
-    const float* __restrict__ perp_sq,
-    __nv_bfloat16* __restrict__ out,
-    int32_t L,
-    int32_t T,
-    int32_t H_off,
-    int64_t p_l,
-    int64_t p_t,
-    int64_t o_l,
-    int64_t o_kv,
-    int64_t o_t,
-    int64_t o_h,
-    int32_t kv_heads,
-    int32_t r_dim,
-    float inv_D,
-    float eps_h,
-    float eps_k) {
-    SPECENC_PDL_WAIT();
-    __shared__ float smem_warp[2];
-    __shared__ float smem_inv_rms;
-
-    int32_t l = blockIdx.y;
-    int32_t t = blockIdx.x;
-    int32_t tid = threadIdx.x;  // 0..63
-    int32_t warp = tid >> 5;    // 0..1
-    int32_t lane = tid & 31;
-    int32_t kv_dim = kv_heads * 128;
-    const __nv_bfloat16* p_base = proj + (int64_t)l * p_l + (int64_t)t * p_t;
-
-    // 1. Reduce ||r||^2 across 64 threads with uint4 loads (r_dim=768 -> 96 uint4s -> 1-2 loads/thread)
-    const uint4* r_u4 = reinterpret_cast<const uint4*>(p_base + 2 * kv_dim);
-    int32_t r_u4_n = r_dim >> 3;
-    float local_sq = 0.0f;
-    for (int32_t i = tid; i < r_u4_n; i += 64) {
-        uint4 v = r_u4[i];
-        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 f = __bfloat1622float2(bp[j]);
-            if constexpr (HAS_BIAS) {
-                int32_t col = i * 8 + j * 2;
-                f.x += bias_r[(int64_t)l * r_dim + col];
-                f.y += bias_r[(int64_t)l * r_dim + col + 1];
-            }
-            local_sq += f.x * f.x + f.y * f.y;
-        }
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_sq += __shfl_xor_sync(0xffffffff, local_sq, off);
-    }
-    if (lane == 0) smem_warp[warp] = local_sq;
-    __syncthreads();
-    if (tid == 0) {
-        float tot = smem_warp[0] + smem_warp[1];
-        if constexpr (HAS_BIAS) tot += perp_sq[l];
-        smem_inv_rms = rsqrtf(tot * inv_D + eps_h);
-    }
-    __syncthreads();
-    float inv_rms_h = smem_inv_rms;
-
-    // 2. 8 threads per KV head: g = tid & 7 selects 8 consecutive BF16s (1 uint4) in each 64-element half!
-    int32_t g = tid & 7;
-    int32_t h0 = tid >> 3;  // 0..7
-    const float4* c0_p = reinterpret_cast<const float4*>(cos_tbl + (int64_t)t * 128 + g * 8);
-    const float4* c1_p = reinterpret_cast<const float4*>(cos_tbl + (int64_t)t * 128 + 64 + g * 8);
-    const float4* s0_p = reinterpret_cast<const float4*>(sin_tbl + (int64_t)t * 128 + g * 8);
-    const float4* s1_p = reinterpret_cast<const float4*>(sin_tbl + (int64_t)t * 128 + 64 + g * 8);
-    float4 c0a = c0_p[0], c0b = c0_p[1];
-    float4 c1a = c1_p[0], c1b = c1_p[1];
-    float4 s0a = s0_p[0], s0b = s0_p[1];
-    float4 s1a = s1_p[0], s1b = s1_p[1];
-    float c0[8] = {c0a.x, c0a.y, c0a.z, c0a.w, c0b.x, c0b.y, c0b.z, c0b.w};
-    float c1[8] = {c1a.x, c1a.y, c1a.z, c1a.w, c1b.x, c1b.y, c1b.z, c1b.w};
-    float s0[8] = {s0a.x, s0a.y, s0a.z, s0a.w, s0b.x, s0b.y, s0b.z, s0b.w};
-    float s1[8] = {s1a.x, s1a.y, s1a.z, s1a.w, s1b.x, s1b.y, s1b.z, s1b.w};
-
-    float2 kn0[4], kn1[4];
-    if constexpr (HAS_KNORM) {
-        uint4 knu0 = reinterpret_cast<const uint4*>(k_norm + (int64_t)l * 128)[g];
-        uint4 knu1 = reinterpret_cast<const uint4*>(k_norm + (int64_t)l * 128)[g + 8];
-        const __nv_bfloat162* knb0 = reinterpret_cast<const __nv_bfloat162*>(&knu0);
-        const __nv_bfloat162* knb1 = reinterpret_cast<const __nv_bfloat162*>(&knu1);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            kn0[i] = __bfloat1622float2(knb0[i]);
-            kn1[i] = __bfloat1622float2(knb1[i]);
-        }
-    }
-
-    __nv_bfloat16* out_t_base = out + (int64_t)l * o_l + (int64_t)(H_off + t) * o_t;
-    for (int32_t h = h0; h < kv_heads; h += 8) {
-        int32_t h_off_el = h * 128;
-        const uint4* k_u4 = reinterpret_cast<const uint4*>(p_base + h_off_el);
-        const uint4* v_u4 = reinterpret_cast<const uint4*>(p_base + kv_dim + h_off_el);
-        uint4 ku0 = k_u4[g], ku1 = k_u4[g + 8];
-        uint4 vu0 = v_u4[g], vu1 = v_u4[g + 8];
-        __nv_bfloat162* kb0 = reinterpret_cast<__nv_bfloat162*>(&ku0);
-        __nv_bfloat162* kb1 = reinterpret_cast<__nv_bfloat162*>(&ku1);
-        __nv_bfloat162* vb0 = reinterpret_cast<__nv_bfloat162*>(&vu0);
-        __nv_bfloat162* vb1 = reinterpret_cast<__nv_bfloat162*>(&vu1);
-
-        float2 kf0[4], kf1[4];
-        float ksq = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 v0 = __bfloat1622float2(vb0[i]);
-            float2 v1 = __bfloat1622float2(vb1[i]);
-            float2 k0 = __bfloat1622float2(kb0[i]);
-            float2 k1 = __bfloat1622float2(kb1[i]);
-            if constexpr (HAS_BIAS) {
-                int32_t col0 = h_off_el + g * 8 + i * 2;
-                int32_t col1 = col0 + 64;
-                k0.x += bias_k[(int64_t)l * kv_dim + col0]; k0.y += bias_k[(int64_t)l * kv_dim + col0 + 1];
-                k1.x += bias_k[(int64_t)l * kv_dim + col1]; k1.y += bias_k[(int64_t)l * kv_dim + col1 + 1];
-                v0.x += bias_v[(int64_t)l * kv_dim + col0]; v0.y += bias_v[(int64_t)l * kv_dim + col0 + 1];
-                v1.x += bias_v[(int64_t)l * kv_dim + col1]; v1.y += bias_v[(int64_t)l * kv_dim + col1 + 1];
-            }
-            vb0[i] = __float22bfloat162_rn(make_float2(v0.x * inv_rms_h, v0.y * inv_rms_h));
-            vb1[i] = __float22bfloat162_rn(make_float2(v1.x * inv_rms_h, v1.y * inv_rms_h));
-            kf0[i] = __bfloat1622float2(__float22bfloat162_rn(make_float2(k0.x * inv_rms_h, k0.y * inv_rms_h)));
-            kf1[i] = __bfloat1622float2(__float22bfloat162_rn(make_float2(k1.x * inv_rms_h, k1.y * inv_rms_h)));
-            if constexpr (HAS_KNORM) {
-                ksq += kf0[i].x * kf0[i].x + kf0[i].y * kf0[i].y + kf1[i].x * kf1[i].x + kf1[i].y * kf1[i].y;
-            }
-        }
-        uint4* ov_u4 = reinterpret_cast<uint4*>(out_t_base + o_kv + (int64_t)h * o_h);
-        ov_u4[g] = vu0;
-        ov_u4[g + 8] = vu1;
-
-        float kscale = 1.0f;
-        if constexpr (HAS_KNORM) {
-            unsigned mask8 = 0xFFu << (lane & 24);
-            ksq += __shfl_xor_sync(mask8, ksq, 4, 8);
-            ksq += __shfl_xor_sync(mask8, ksq, 2, 8);
-            ksq += __shfl_xor_sync(mask8, ksq, 1, 8);
-            kscale = rsqrtf(ksq * (1.0f / 128.0f) + eps_k);
-        }
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 k0 = kf0[i], k1 = kf1[i];
-            if constexpr (HAS_KNORM) {
-                k0 = __bfloat1622float2(__float22bfloat162_rn(make_float2(k0.x * kscale, k0.y * kscale)));
-                k1 = __bfloat1622float2(__float22bfloat162_rn(make_float2(k1.x * kscale, k1.y * kscale)));
-                k0.x *= kn0[i].x; k0.y *= kn0[i].y;
-                k1.x *= kn1[i].x; k1.y *= kn1[i].y;
-            }
-            int j = 2 * i;
-            kb0[i] = __float22bfloat162_rn(make_float2(k0.x * c0[j] - k1.x * s0[j], k0.y * c0[j + 1] - k1.y * s0[j + 1]));
-            kb1[i] = __float22bfloat162_rn(make_float2(k1.x * c1[j] + k0.x * s1[j], k1.y * c1[j + 1] + k0.y * s1[j + 1]));
-        }
-        uint4* ok_u4 = reinterpret_cast<uint4*>(out_t_base + (int64_t)h * o_h);
-        ok_u4[g] = ku0;
-        ok_u4[g + 8] = ku1;
-    }
-    SPECENC_PDL_TRIGGER();
-}
-
 // Fast 4-warp (1 warp per token, 4 tokens/CTA) KV epilogue + K-norm + RoPE + direct store for head_dim=128, r_dim=768.
 // Eliminates SMEM reduction barriers (pure warp shuffle for ||r||^2) and broadcasts k_norm[l] via SMEM across 4 tokens.
 template <bool HAS_KNORM, bool HAS_BIAS>
@@ -1494,28 +1147,42 @@ __global__ void kv_epilogue_rope_store_d128_w4_kernel(
     int32_t kv_dim = kv_heads * 128;
     const __nv_bfloat16* p_base = proj + (int64_t)l * p_l + (int64_t)t * p_t;
     const uint4* r_u4 = reinterpret_cast<const uint4*>(p_base + 2 * kv_dim);
-    uint4 rv0 = r_u4[lane], rv1 = r_u4[lane + 32], rv2 = r_u4[lane + 64];
-    const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&rv0);
-    const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&rv1);
-    const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&rv2);
     float local_sq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float2 f0 = __bfloat1622float2(rb0[i]);
-        float2 f1 = __bfloat1622float2(rb1[i]);
-        float2 f2 = __bfloat1622float2(rb2[i]);
-        if constexpr (HAS_BIAS) {
-            int32_t c0 = lane * 8 + i * 2;
-            int32_t c1 = (lane + 32) * 8 + i * 2;
-            int32_t c2 = (lane + 64) * 8 + i * 2;
-            const float* br = bias_r + (int64_t)l * r_dim;
-            f0.x += br[c0]; f0.y += br[c0 + 1];
-            f1.x += br[c1]; f1.y += br[c1 + 1];
-            f2.x += br[c2]; f2.y += br[c2 + 1];
+    if (r_dim == 768) {
+        uint4 rv0 = r_u4[lane], rv1 = r_u4[lane + 32], rv2 = r_u4[lane + 64];
+        const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&rv0);
+        const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&rv1);
+        const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&rv2);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f0 = __bfloat1622float2(rb0[i]);
+            float2 f1 = __bfloat1622float2(rb1[i]);
+            float2 f2 = __bfloat1622float2(rb2[i]);
+            if constexpr (HAS_BIAS) {
+                const float* br = bias_r + (int64_t)l * r_dim;
+                int32_t c0 = lane * 8 + i * 2, c1 = c0 + 256, c2 = c0 + 512;
+                f0.x += br[c0]; f0.y += br[c0 + 1];
+                f1.x += br[c1]; f1.y += br[c1 + 1];
+                f2.x += br[c2]; f2.y += br[c2 + 1];
+            }
+            local_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y + f2.x * f2.x + f2.y * f2.y;
         }
-        local_sq += f0.x * f0.x + f0.y * f0.y
-                  + f1.x * f1.x + f1.y * f1.y
-                  + f2.x * f2.x + f2.y * f2.y;
+    } else {
+        int32_t r_u4_n = r_dim >> 3;
+        for (int32_t idx = lane; idx < r_u4_n; idx += 32) {
+            uint4 rv = r_u4[idx];
+            const __nv_bfloat162* rb = reinterpret_cast<const __nv_bfloat162*>(&rv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 f = __bfloat1622float2(rb[i]);
+                if constexpr (HAS_BIAS) {
+                    int32_t col = idx * 8 + i * 2;
+                    const float* br = bias_r + (int64_t)l * r_dim;
+                    f.x += br[col]; f.y += br[col + 1];
+                }
+                local_sq += f.x * f.x + f.y * f.y;
+            }
+        }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1652,28 +1319,9 @@ void kv_epilogue_rope_store_bf16(
     const float* ps_ptr = has_bias ? perp_sq.data_ptr<float>() : c_ptr;
     __nv_bfloat16* o_ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
 
-    if (r_dim == 768) {
-        dim3 grid((T + 3) / 4, L);
-        dim3 block(128);
-        auto launch4 = [&](auto fn) {
-            launch_maybe_pdl(
-                fn, grid, block, stream, use_pdl,
-                p_ptr, c_ptr, s_ptr, kn_ptr, br_ptr, bk_ptr, bv_ptr, ps_ptr, o_ptr,
-                L, T, (int32_t)h_off,
-                proj.stride(0), proj.stride(1),
-                out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-                (int32_t)kv_heads, (int32_t)r_dim, inv_D, (float)eps_h, (float)eps_k);
-        };
-        if (has_knorm && has_bias) launch4(kv_epilogue_rope_store_d128_w4_kernel<true, true>);
-        else if (has_knorm && !has_bias) launch4(kv_epilogue_rope_store_d128_w4_kernel<true, false>);
-        else if (!has_knorm && has_bias) launch4(kv_epilogue_rope_store_d128_w4_kernel<false, true>);
-        else launch4(kv_epilogue_rope_store_d128_w4_kernel<false, false>);
-        return;
-    }
-
-    dim3 grid(T, L);
-    dim3 block(64);
-    auto launch = [&](auto fn) {
+    dim3 grid((T + 3) / 4, L);
+    dim3 block(128);
+    auto launch4 = [&](auto fn) {
         launch_maybe_pdl(
             fn, grid, block, stream, use_pdl,
             p_ptr, c_ptr, s_ptr, kn_ptr, br_ptr, bk_ptr, bv_ptr, ps_ptr, o_ptr,
@@ -1682,10 +1330,10 @@ void kv_epilogue_rope_store_bf16(
             out.stride(0), out.stride(1), out.stride(2), out.stride(3),
             (int32_t)kv_heads, (int32_t)r_dim, inv_D, (float)eps_h, (float)eps_k);
     };
-    if (has_knorm && has_bias) launch(kv_epilogue_rope_store_d128_kernel<true, true>);
-    else if (has_knorm && !has_bias) launch(kv_epilogue_rope_store_d128_kernel<true, false>);
-    else if (!has_knorm && has_bias) launch(kv_epilogue_rope_store_d128_kernel<false, true>);
-    else launch(kv_epilogue_rope_store_d128_kernel<false, false>);
+    if (has_knorm && has_bias) launch4(kv_epilogue_rope_store_d128_w4_kernel<true, true>);
+    else if (has_knorm && !has_bias) launch4(kv_epilogue_rope_store_d128_w4_kernel<true, false>);
+    else if (!has_knorm && has_bias) launch4(kv_epilogue_rope_store_d128_w4_kernel<false, true>);
+    else launch4(kv_epilogue_rope_store_d128_w4_kernel<false, false>);
 }
 
 struct AlgoKey {
@@ -2103,110 +1751,6 @@ void moe_cublaslt_ffn_bf16(
 
 // Run dense FFN (on aux stream 1) concurrently with per-expert MoE FFN (on main_s / aux streams 2..ns)
 // using cached cuBLASLt plans for dense and bucketed algos for experts!
-void moe_cublaslt_ffn_with_dense_bf16(
-    torch::Tensor z_sorted,
-    torch::Tensor up_t,
-    torch::Tensor down_t,
-    torch::Tensor y_sorted,
-    torch::Tensor z_dense,
-    torch::Tensor dense_up_t,
-    torch::Tensor dense_dn_t,
-    torch::Tensor dense_h,
-    torch::Tensor residual,
-    torch::Tensor dense_out,
-    std::vector<int64_t> ends,
-    int64_t nstreams) {
-    c10::cuda::CUDAGuard device_guard(z_sorted.device());
-    int64_t E = up_t.size(0);
-    int64_t ffn = up_t.size(1);
-    int64_t d = up_t.size(2);
-    int64_t M_dense = z_dense.size(0);
-    int64_t N_dense = dense_up_t.size(0);
-    int64_t max_m = 0, prev = 0;
-    for (int64_t e = 0; e < E; ++e) {
-        int64_t cnt = ends[e] - prev;
-        if (cnt > max_m) max_m = cnt;
-        prev = ends[e];
-    }
-
-    int ns = (int)std::min<int64_t>(std::max<int64_t>(nstreams, 1), 3);  // streams 0, 2, 3 for MoE; stream 1 for dense
-    int dev = z_sorted.device().index();
-    auto handle = at::cuda::getCurrentCUDABlasLtHandle();
-    auto main_s = at::cuda::getCurrentCUDAStream();
-    AuxStreams& aux = get_tl_aux(dev);
-
-    size_t need_bytes = (size_t)ns * (size_t)std::max<int64_t>(max_m, 1) * (size_t)ffn * sizeof(__nv_bfloat16);
-    if (aux.h_buf_bytes < need_bytes) {
-        if (aux.h_buf != nullptr) {
-            cudaStreamSynchronize(main_s);
-            for (int i = 1; i < 4; ++i) {
-                if (aux.streams[i] != nullptr) cudaStreamSynchronize(aux.streams[i]);
-            }
-            cudaFree(aux.h_buf);
-            aux.h_buf = nullptr;
-            aux.h_buf_bytes = 0;
-        }
-        TORCH_CHECK(cudaMalloc(&aux.h_buf, need_bytes) == cudaSuccess, "cudaMalloc h_buf failed");
-        aux.h_buf_bytes = need_bytes;
-    }
-
-    cudaEventRecord(aux.ev_start, main_s);
-    cudaStreamWaitEvent(aux.streams[1], aux.ev_start, 0);
-    for (int i = 1; i < ns; ++i) {
-        cudaStreamWaitEvent(aux.streams[i + 1], aux.ev_start, 0);
-    }
-
-    // Launch dense FFN on aux.streams[1]
-    if (M_dense > 0) {
-        run_cublaslt_gemm_ptr(
-            handle, aux.streams[1], dev, aux.ws[1],
-            z_dense.data_ptr(), dense_up_t.data_ptr(), dense_h.data_ptr(),
-            M_dense, N_dense, d, true, true);
-        run_cublaslt_gemm_ptr(
-            handle, aux.streams[1], dev, aux.ws[1],
-            dense_h.data_ptr(), dense_dn_t.data_ptr(), dense_out.data_ptr(),
-            M_dense, d, N_dense, false, true, residual.data_ptr(), 1.0f);
-    }
-
-    // Launch per-expert MoE FFN on main_s (slot 0) and aux.streams[2..ns]
-    const __nv_bfloat16* z_base = reinterpret_cast<const __nv_bfloat16*>(z_sorted.data_ptr());
-    const __nv_bfloat16* up_base = reinterpret_cast<const __nv_bfloat16*>(up_t.data_ptr());
-    const __nv_bfloat16* dn_base = reinterpret_cast<const __nv_bfloat16*>(down_t.data_ptr());
-    __nv_bfloat16* y_base = reinterpret_cast<__nv_bfloat16*>(y_sorted.data_ptr());
-    __nv_bfloat16* h_base = reinterpret_cast<__nv_bfloat16*>(aux.h_buf);
-
-    prev = 0;
-    for (int64_t e = 0; e < E; ++e) {
-        int64_t cnt = ends[e] - prev;
-        if (cnt > 0) {
-            int si = (int)(e % ns);
-            int ws_idx = (si == 0) ? 0 : (si + 1);
-            cudaStream_t st = (si == 0) ? (cudaStream_t)main_s : aux.streams[si + 1];
-            void* hp = h_base + (int64_t)si * max_m * ffn;
-            run_cublaslt_gemm_ptr(
-                handle, st, dev, aux.ws[ws_idx],
-                z_base + prev * d,
-                up_base + e * ffn * d,
-                hp,
-                cnt, ffn, d, true);
-            run_cublaslt_gemm_ptr(
-                handle, st, dev, aux.ws[ws_idx],
-                hp,
-                dn_base + e * d * ffn,
-                y_base + prev * d,
-                cnt, d, ffn, false);
-        }
-        prev = ends[e];
-    }
-
-    cudaEventRecord(aux.ev_done[1], aux.streams[1]);
-    cudaStreamWaitEvent(main_s, aux.ev_done[1], 0);
-    for (int i = 1; i < ns; ++i) {
-        cudaEventRecord(aux.ev_done[i + 1], aux.streams[i + 1]);
-        cudaStreamWaitEvent(main_s, aux.ev_done[i + 1], 0);
-    }
-}
-
 // General vectorized uint4 RMSNorm for any width divisible by 8 (e.g. target embed_norm width=4096/5120/3840).
 // 1 CTA (256 threads = 8 warps) per row.
 __global__ void rmsnorm_bf16_kernel(
@@ -2729,78 +2273,6 @@ void moe_dispatch_e8_cuda(
 
 // 2-pass zero-mod preshift_rmsnorm for d=768: 1 CTA processes 8 tokens of stream s (grid=(ceil(T/8), Sk)).
 // Loads shift[s] and weight ONCE into registers per warp, then processes 8 consecutive tokens -> zero modulo, 8x less shift/weight traffic!
-__global__ void preshift_rmsnorm_d768_bf16_v2_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ shift,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ out,
-    int32_t tokens,
-    int32_t streams,
-    float eps) {
-    SPECENC_PDL_WAIT();
-    int32_t warp = threadIdx.x >> 5;
-    int32_t lane = threadIdx.x & 31;
-    int32_t s = blockIdx.y;
-    int32_t t = blockIdx.x * 8 + warp;
-    if (t < tokens) {
-        const uint4* sp = reinterpret_cast<const uint4*>(shift + (int64_t)s * 768);
-        const uint4* wp = reinterpret_cast<const uint4*>(weight);
-        int64_t row = (int64_t)t * streams + s;
-        const uint4* xp = reinterpret_cast<const uint4*>(x + row * 768);
-        uint4* op = reinterpret_cast<uint4*>(out + row * 768);
-
-        uint4 xv0 = xp[lane], xv1 = xp[lane + 32], xv2 = xp[lane + 64];
-        uint4 sv0 = sp[lane], sv1 = sp[lane + 32], sv2 = sp[lane + 64];
-        uint4 wv0 = wp[lane], wv1 = wp[lane + 32], wv2 = wp[lane + 64];
-        const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
-        const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-        const __nv_bfloat162* xb2 = reinterpret_cast<const __nv_bfloat162*>(&xv2);
-        const __nv_bfloat162* sb0 = reinterpret_cast<const __nv_bfloat162*>(&sv0);
-        const __nv_bfloat162* sb1 = reinterpret_cast<const __nv_bfloat162*>(&sv1);
-        const __nv_bfloat162* sb2 = reinterpret_cast<const __nv_bfloat162*>(&sv2);
-        const __nv_bfloat162* wb0 = reinterpret_cast<const __nv_bfloat162*>(&wv0);
-        const __nv_bfloat162* wb1 = reinterpret_cast<const __nv_bfloat162*>(&wv1);
-        const __nv_bfloat162* wb2 = reinterpret_cast<const __nv_bfloat162*>(&wv2);
-
-        float2 f0[4], f1[4], f2[4];
-        float sum_sq = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 a0 = __bfloat1622float2(xb0[i]), b0 = __bfloat1622float2(sb0[i]);
-            float2 a1 = __bfloat1622float2(xb1[i]), b1 = __bfloat1622float2(sb1[i]);
-            float2 a2 = __bfloat1622float2(xb2[i]), b2 = __bfloat1622float2(sb2[i]);
-            f0[i] = make_float2(a0.x + b0.x, a0.y + b0.y);
-            f1[i] = make_float2(a1.x + b1.x, a1.y + b1.y);
-            f2[i] = make_float2(a2.x + b2.x, a2.y + b2.y);
-            sum_sq += f0[i].x * f0[i].x + f0[i].y * f0[i].y
-                    + f1[i].x * f1[i].x + f1[i].y * f1[i].y
-                    + f2[i].x * f2[i].x + f2[i].y * f2[i].y;
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
-        }
-        float scale = rsqrtf(sum_sq * (1.0f / 768.0f) + eps);
-        uint4 ov0, ov1, ov2;
-        __nv_bfloat162* ob0 = reinterpret_cast<__nv_bfloat162*>(&ov0);
-        __nv_bfloat162* ob1 = reinterpret_cast<__nv_bfloat162*>(&ov1);
-        __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ov2);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 w0 = __bfloat1622float2(wb0[i]);
-            float2 w1 = __bfloat1622float2(wb1[i]);
-            float2 w2 = __bfloat1622float2(wb2[i]);
-            ob0[i] = __float22bfloat162_rn(make_float2(f0[i].x * scale * w0.x, f0[i].y * scale * w0.y));
-            ob1[i] = __float22bfloat162_rn(make_float2(f1[i].x * scale * w1.x, f1[i].y * scale * w1.y));
-            ob2[i] = __float22bfloat162_rn(make_float2(f2[i].x * scale * w2.x, f2[i].y * scale * w2.y));
-        }
-        op[lane] = ov0;
-        op[lane + 32] = ov1;
-        op[lane + 64] = ov2;
-    }
-    SPECENC_PDL_TRIGGER();
-}
-
 // Sequential 1D grid preshift_rmsnorm for d=768: consecutive warps read/write consecutive HBM rows (no Sk-stride!),
 // using Granlund-Montgomery unsigned division to compute row % streams without hardware integer division.
 __global__ void preshift_rmsnorm_d768_bf16_seq_kernel(
@@ -2885,15 +2357,6 @@ __global__ void preshift_rmsnorm_d768_bf16_seq_kernel(
     SPECENC_PDL_TRIGGER();
 }
 
-void preshift_rmsnorm_d768_bf16(
-    torch::Tensor x,
-    torch::Tensor shift,
-    torch::Tensor weight,
-    torch::Tensor out,
-    double eps,
-    int64_t streams,
-    bool use_pdl);
-
 void preshift_rmsnorm_d768_bf16_v2(
     torch::Tensor x,
     torch::Tensor shift,
@@ -2905,30 +2368,27 @@ void preshift_rmsnorm_d768_bf16_v2(
     c10::cuda::CUDAGuard device_guard(x.device());
     int64_t rows = x.numel() / 768;
     if (rows == 0) return;
-    if (rows <= 0x7FFFFFFF && streams >= 1 && streams <= 65535) {
-        uint32_t d = (uint32_t)streams;
-        bool is_pow2 = (d & (d - 1u)) == 0;
-        uint32_t gm_magic = 0, gm_shift = 0;
-        if (!is_pow2) {
-            uint32_t l = 0;
-            uint32_t v = d - 1u;
-            while (v > 0) { v >>= 1; l++; }
-            uint64_t m64 = ((1ULL << (32 + l)) + d - 1ULL) / d - (1ULL << 32);
-            gm_magic = (uint32_t)m64;
-            gm_shift = l - 1u;
-        }
-        int blocks = (int)((rows + 7) / 8);
-        auto stream = at::cuda::getCurrentCUDAStream();
-        launch_maybe_pdl(
-            preshift_rmsnorm_d768_bf16_seq_kernel, dim3(blocks), dim3(256), stream, use_pdl,
-            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(shift.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-            (int32_t)rows, d, gm_magic, gm_shift, is_pow2, (float)eps);
-        return;
+    TORCH_CHECK(rows <= 0x7FFFFFFF && streams >= 1 && streams <= 65535, "preshift_rmsnorm_d768_bf16_v2 bounds");
+    uint32_t d = (uint32_t)streams;
+    bool is_pow2 = (d & (d - 1u)) == 0;
+    uint32_t gm_magic = 0, gm_shift = 0;
+    if (!is_pow2) {
+        uint32_t l = 0;
+        uint32_t v = d - 1u;
+        while (v > 0) { v >>= 1; l++; }
+        uint64_t m64 = ((1ULL << (32 + l)) + d - 1ULL) / d - (1ULL << 32);
+        gm_magic = (uint32_t)m64;
+        gm_shift = l - 1u;
     }
-    preshift_rmsnorm_d768_bf16(x, shift, weight, out, eps, streams, use_pdl);
+    int blocks = (int)((rows + 7) / 8);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    launch_maybe_pdl(
+        preshift_rmsnorm_d768_bf16_seq_kernel, dim3(blocks), dim3(256), stream, use_pdl,
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(shift.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        (int32_t)rows, d, gm_magic, gm_shift, is_pow2, (float)eps);
 }
 
 // Faster fused residual + RMSNorm + shift + router + top2 for d=768, E=8:
@@ -3151,99 +2611,6 @@ void residual_rmsnorm_shift_router_d768_v2_bf16(
 
 // 1 warp (32 threads) per row of width 768 (96 uint4s = 3 uint4s/thread).
 // 8 warps = 256 threads per CTA -> 8 rows per CTA.
-__global__ void preshift_rmsnorm_d768_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ shift,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ out,
-    int32_t rows,
-    int32_t streams,
-    float eps) {
-    SPECENC_PDL_WAIT();
-    int32_t warp = threadIdx.x >> 5;
-    int32_t lane = threadIdx.x & 31;
-    int32_t row = blockIdx.x * 8 + warp;
-    if (row < rows) {
-        int32_t s = row % streams;
-        const uint4* xp = reinterpret_cast<const uint4*>(x + (int64_t)row * 768);
-        const uint4* sp = reinterpret_cast<const uint4*>(shift + (int64_t)s * 768);
-        const uint4* wp = reinterpret_cast<const uint4*>(weight);
-        uint4* op = reinterpret_cast<uint4*>(out + (int64_t)row * 768);
-
-        uint4 xv0 = xp[lane], xv1 = xp[lane + 32], xv2 = xp[lane + 64];
-        uint4 sv0 = sp[lane], sv1 = sp[lane + 32], sv2 = sp[lane + 64];
-        uint4 wv0 = wp[lane], wv1 = wp[lane + 32], wv2 = wp[lane + 64];
-        const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
-        const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-        const __nv_bfloat162* xb2 = reinterpret_cast<const __nv_bfloat162*>(&xv2);
-        const __nv_bfloat162* sb0 = reinterpret_cast<const __nv_bfloat162*>(&sv0);
-        const __nv_bfloat162* sb1 = reinterpret_cast<const __nv_bfloat162*>(&sv1);
-        const __nv_bfloat162* sb2 = reinterpret_cast<const __nv_bfloat162*>(&sv2);
-        const __nv_bfloat162* wb0 = reinterpret_cast<const __nv_bfloat162*>(&wv0);
-        const __nv_bfloat162* wb1 = reinterpret_cast<const __nv_bfloat162*>(&wv1);
-        const __nv_bfloat162* wb2 = reinterpret_cast<const __nv_bfloat162*>(&wv2);
-
-        float2 f0[4], f1[4], f2[4];
-        float sum_sq = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 a0 = __bfloat1622float2(xb0[i]), b0 = __bfloat1622float2(sb0[i]);
-            float2 a1 = __bfloat1622float2(xb1[i]), b1 = __bfloat1622float2(sb1[i]);
-            float2 a2 = __bfloat1622float2(xb2[i]), b2 = __bfloat1622float2(sb2[i]);
-            f0[i] = make_float2(a0.x + b0.x, a0.y + b0.y);
-            f1[i] = make_float2(a1.x + b1.x, a1.y + b1.y);
-            f2[i] = make_float2(a2.x + b2.x, a2.y + b2.y);
-            sum_sq += f0[i].x * f0[i].x + f0[i].y * f0[i].y
-                    + f1[i].x * f1[i].x + f1[i].y * f1[i].y
-                    + f2[i].x * f2[i].x + f2[i].y * f2[i].y;
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
-        }
-        float scale = rsqrtf(sum_sq * (1.0f / 768.0f) + eps);
-        uint4 ov0, ov1, ov2;
-        __nv_bfloat162* ob0 = reinterpret_cast<__nv_bfloat162*>(&ov0);
-        __nv_bfloat162* ob1 = reinterpret_cast<__nv_bfloat162*>(&ov1);
-        __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ov2);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 w0 = __bfloat1622float2(wb0[i]);
-            float2 w1 = __bfloat1622float2(wb1[i]);
-            float2 w2 = __bfloat1622float2(wb2[i]);
-            ob0[i] = __float22bfloat162_rn(make_float2(f0[i].x * scale * w0.x, f0[i].y * scale * w0.y));
-            ob1[i] = __float22bfloat162_rn(make_float2(f1[i].x * scale * w1.x, f1[i].y * scale * w1.y));
-            ob2[i] = __float22bfloat162_rn(make_float2(f2[i].x * scale * w2.x, f2[i].y * scale * w2.y));
-        }
-        op[lane] = ov0;
-        op[lane + 32] = ov1;
-        op[lane + 64] = ov2;
-    }
-    SPECENC_PDL_TRIGGER();
-}
-
-void preshift_rmsnorm_d768_bf16(
-    torch::Tensor x,
-    torch::Tensor shift,
-    torch::Tensor weight,
-    torch::Tensor out,
-    double eps,
-    int64_t streams,
-    bool use_pdl) {
-    c10::cuda::CUDAGuard device_guard(x.device());
-    int32_t rows = (int32_t)(x.numel() / 768);
-    if (rows == 0) return;
-    int blocks = (rows + 7) / 8;
-    auto stream = at::cuda::getCurrentCUDAStream();
-    launch_maybe_pdl(
-        preshift_rmsnorm_d768_bf16_kernel, dim3(blocks), dim3(256), stream, use_pdl,
-        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(shift.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-        rows, (int32_t)streams, (float)eps);
-}
-
 template <bool HAS_ADD, bool WRITE_CONTENT>
 __global__ void residual_rmsnorm_shift_d768_bf16_kernel(
     __nv_bfloat16* __restrict__ x,
@@ -3578,294 +2945,10 @@ void moe_combine_next_norm_d768_bf16(
 }
 
 // Single-kernel top-2 router for E == 8 experts: softmax(logits + shift_logits), top2(logits + shift_logits + bias), renormalize.
-__global__ void router_top2_e8_bf16_kernel(
-    const __nv_bfloat16* __restrict__ logits,
-    const float* __restrict__ shift_logits,
-    const float* __restrict__ sel_bias,
-    int32_t* __restrict__ chosen_out,
-    float* __restrict__ weights_out,
-    int32_t rows,
-    int32_t streams) {
-    SPECENC_PDL_WAIT();
-    int32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < rows) {
-        int32_t s = row % streams;
-        uint4 lv = reinterpret_cast<const uint4*>(logits)[row];
-        const __nv_bfloat162* lb = reinterpret_cast<const __nv_bfloat162*>(&lv);
-        const float* sl = shift_logits + s * 8;
-        float v[8];
-        float max_v = -1e30f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 f = __bfloat1622float2(lb[i]);
-            v[2 * i] = f.x + sl[2 * i];
-            v[2 * i + 1] = f.y + sl[2 * i + 1];
-            max_v = fmaxf(max_v, fmaxf(v[2 * i], v[2 * i + 1]));
-        }
-        int32_t e0 = 0, e1 = 1;
-        float b0 = -1e30f, b1 = -1e30f;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            float sc = v[e] + sel_bias[e];
-            if (sc > b0) {
-                b1 = b0; e1 = e0;
-                b0 = sc; e0 = e;
-            } else if (sc > b1) {
-                b1 = sc; e1 = e;
-            }
-        }
-        float m2 = fmaxf(v[e0], v[e1]);
-        float p0 = expf(v[e0] - m2);
-        float p1 = expf(v[e1] - m2);
-        float inv_s = 1.0f / (p0 + p1);
-        chosen_out[row * 2] = e0;
-        chosen_out[row * 2 + 1] = e1;
-        weights_out[row * 2] = p0 * inv_s;
-        weights_out[row * 2 + 1] = p1 * inv_s;
-    }
-    SPECENC_PDL_TRIGGER();
-}
-
-void router_top2_bf16(
-    torch::Tensor logits,
-    torch::Tensor shift_logits,
-    torch::Tensor sel_bias,
-    torch::Tensor chosen_out,
-    torch::Tensor weights_out,
-    int64_t streams,
-    bool use_pdl) {
-    c10::cuda::CUDAGuard device_guard(logits.device());
-    TORCH_CHECK(logits.is_contiguous() && logits.size(1) == 8 && logits.scalar_type() == at::kBFloat16);
-    int32_t rows = (int32_t)logits.size(0);
-    if (rows == 0) return;
-    int blocks = (rows + 255) / 256;
-    auto stream = at::cuda::getCurrentCUDAStream();
-    launch_maybe_pdl(
-        router_top2_e8_bf16_kernel, dim3(blocks), dim3(256), stream, use_pdl,
-        reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()),
-        shift_logits.data_ptr<float>(),
-        sel_bias.data_ptr<float>(),
-        chosen_out.data_ptr<int32_t>(),
-        weights_out.data_ptr<float>(),
-        rows, (int32_t)streams);
-}
-
 // 5-in-1 fused FFN pre-pass for width=768, experts=8:
 // x += add; content = RMSNorm(x) * norm_w; z = content + shift;
 // logits = content @ router_w^T + shift_logits; chosen, weights = top2_softmax(logits, sel_bias).
 // Loads router_w [8, 768] (12 KB) once into SMEM per CTA of 32 rows (8 warps x 4 rows/warp).
-__global__ void residual_rmsnorm_shift_router_d768_bf16_kernel(
-    __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ add,
-    const __nv_bfloat16* __restrict__ norm_w,
-    const __nv_bfloat16* __restrict__ shift,
-    const __nv_bfloat16* __restrict__ router_w,
-    const float* __restrict__ shift_logits,
-    const float* __restrict__ sel_bias,
-    __nv_bfloat16* __restrict__ out_z,
-    int32_t* __restrict__ chosen_out,
-    float* __restrict__ weights_out,
-    int32_t rows,
-    int32_t streams,
-    float eps) {
-    SPECENC_PDL_WAIT();
-    __shared__ uint4 smem_rw[8 * 96];  // 12 KB
-    __shared__ uint4 smem_nw[96];      // 1.5 KB
-    __shared__ float smem_bias[8];
-
-    int32_t tid = threadIdx.x;
-    const uint4* rw_g = reinterpret_cast<const uint4*>(router_w);
-    #pragma unroll
-    for (int i = tid; i < 8 * 96; i += 256) {
-        smem_rw[i] = rw_g[i];
-    }
-    if (tid < 96) {
-        smem_nw[tid] = reinterpret_cast<const uint4*>(norm_w)[tid];
-    }
-    if (tid < 8) {
-        smem_bias[tid] = sel_bias[tid];
-    }
-    __syncthreads();
-
-    int32_t warp = tid >> 5;
-    int32_t lane = tid & 31;
-    uint4 wv0 = smem_nw[lane], wv1 = smem_nw[lane + 32], wv2 = smem_nw[lane + 64];
-    const __nv_bfloat162* wb0 = reinterpret_cast<const __nv_bfloat162*>(&wv0);
-    const __nv_bfloat162* wb1 = reinterpret_cast<const __nv_bfloat162*>(&wv1);
-    const __nv_bfloat162* wb2 = reinterpret_cast<const __nv_bfloat162*>(&wv2);
-    float2 wf0[4], wf1[4], wf2[4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        wf0[i] = __bfloat1622float2(wb0[i]);
-        wf1[i] = __bfloat1622float2(wb1[i]);
-        wf2[i] = __bfloat1622float2(wb2[i]);
-    }
-
-    int32_t base_row = blockIdx.x * 32 + warp * 4;
-    for (int32_t r = 0; r < 4; ++r) {
-        int32_t row = base_row + r;
-        if (row >= rows) break;
-        int32_t s = row % streams;
-        uint4* xp = reinterpret_cast<uint4*>(x + (int64_t)row * 768);
-        const uint4* ap = reinterpret_cast<const uint4*>(add + (int64_t)row * 768);
-        const uint4* sp = reinterpret_cast<const uint4*>(shift + (int64_t)s * 768);
-        uint4* ozp = reinterpret_cast<uint4*>(out_z + (int64_t)row * 768);
-
-        uint4 xv0 = xp[lane], xv1 = xp[lane + 32], xv2 = xp[lane + 64];
-        uint4 av0 = ap[lane], av1 = ap[lane + 32], av2 = ap[lane + 64];
-        uint4 sv0 = sp[lane], sv1 = sp[lane + 32], sv2 = sp[lane + 64];
-        const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
-        const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-        const __nv_bfloat162* xb2 = reinterpret_cast<const __nv_bfloat162*>(&xv2);
-        const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
-        const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
-        const __nv_bfloat162* ab2 = reinterpret_cast<const __nv_bfloat162*>(&av2);
-        const __nv_bfloat162* sb0 = reinterpret_cast<const __nv_bfloat162*>(&sv0);
-        const __nv_bfloat162* sb1 = reinterpret_cast<const __nv_bfloat162*>(&sv1);
-        const __nv_bfloat162* sb2 = reinterpret_cast<const __nv_bfloat162*>(&sv2);
-
-        uint4 ux0, ux1, ux2;
-        __nv_bfloat162* uxb0 = reinterpret_cast<__nv_bfloat162*>(&ux0);
-        __nv_bfloat162* uxb1 = reinterpret_cast<__nv_bfloat162*>(&ux1);
-        __nv_bfloat162* uxb2 = reinterpret_cast<__nv_bfloat162*>(&ux2);
-        float2 f0[4], f1[4], f2[4];
-        float sum_sq = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 x0 = __bfloat1622float2(xb0[i]), d0 = __bfloat1622float2(ab0[i]);
-            float2 x1 = __bfloat1622float2(xb1[i]), d1 = __bfloat1622float2(ab1[i]);
-            float2 x2 = __bfloat1622float2(xb2[i]), d2 = __bfloat1622float2(ab2[i]);
-            uxb0[i] = __float22bfloat162_rn(make_float2(x0.x + d0.x, x0.y + d0.y));
-            uxb1[i] = __float22bfloat162_rn(make_float2(x1.x + d1.x, x1.y + d1.y));
-            uxb2[i] = __float22bfloat162_rn(make_float2(x2.x + d2.x, x2.y + d2.y));
-            f0[i] = __bfloat1622float2(uxb0[i]);
-            f1[i] = __bfloat1622float2(uxb1[i]);
-            f2[i] = __bfloat1622float2(uxb2[i]);
-            sum_sq += f0[i].x * f0[i].x + f0[i].y * f0[i].y
-                    + f1[i].x * f1[i].x + f1[i].y * f1[i].y
-                    + f2[i].x * f2[i].x + f2[i].y * f2[i].y;
-        }
-        xp[lane] = ux0;
-        xp[lane + 32] = ux1;
-        xp[lane + 64] = ux2;
-
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
-        }
-        float scale = rsqrtf(sum_sq * (1.0f / 768.0f) + eps);
-
-        // Compute content in registers (rounded to bf16->fp32) & write z = content + shift
-        float2 c0[4], c1[4], c2[4];
-        uint4 zv0, zv1, zv2;
-        __nv_bfloat162* zb0 = reinterpret_cast<__nv_bfloat162*>(&zv0);
-        __nv_bfloat162* zb1 = reinterpret_cast<__nv_bfloat162*>(&zv1);
-        __nv_bfloat162* zb2 = reinterpret_cast<__nv_bfloat162*>(&zv2);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 sh0 = __bfloat1622float2(sb0[i]);
-            float2 sh1 = __bfloat1622float2(sb1[i]);
-            float2 sh2 = __bfloat1622float2(sb2[i]);
-            c0[i] = make_float2(f0[i].x * scale * wf0[i].x, f0[i].y * scale * wf0[i].y);
-            c1[i] = make_float2(f1[i].x * scale * wf1[i].x, f1[i].y * scale * wf1[i].y);
-            c2[i] = make_float2(f2[i].x * scale * wf2[i].x, f2[i].y * scale * wf2[i].y);
-            zb0[i] = __float22bfloat162_rn(make_float2(c0[i].x + sh0.x, c0[i].y + sh0.y));
-            zb1[i] = __float22bfloat162_rn(make_float2(c1[i].x + sh1.x, c1[i].y + sh1.y));
-            zb2[i] = __float22bfloat162_rn(make_float2(c2[i].x + sh2.x, c2[i].y + sh2.y));
-        }
-        ozp[lane] = zv0;
-        ozp[lane + 32] = zv1;
-        ozp[lane + 64] = zv2;
-
-        // Compute all 8 router logits directly from content in registers + smem_rw!
-        float lg[8];
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            uint4 r0 = smem_rw[e * 96 + lane];
-            uint4 r1 = smem_rw[e * 96 + lane + 32];
-            uint4 r2 = smem_rw[e * 96 + lane + 64];
-            const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
-            const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
-            const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
-            float dot = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float2 w0 = __bfloat1622float2(rb0[i]);
-                float2 w1 = __bfloat1622float2(rb1[i]);
-                float2 w2 = __bfloat1622float2(rb2[i]);
-                dot += c0[i].x * w0.x + c0[i].y * w0.y
-                     + c1[i].x * w1.x + c1[i].y * w1.y
-                     + c2[i].x * w2.x + c2[i].y * w2.y;
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                dot += __shfl_xor_sync(0xffffffff, dot, off);
-            }
-            lg[e] = dot;
-        }
-        if (lane == 0) {
-            const float* sl = shift_logits + s * 8;
-            int32_t e0 = 0, e1 = 1;
-            float b0 = -1e30f, b1 = -1e30f;
-            float v[8];
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                v[e] = lg[e] + sl[e];
-                float sc = v[e] + smem_bias[e];
-                if (sc > b0) {
-                    b1 = b0; e1 = e0;
-                    b0 = sc; e0 = e;
-                } else if (sc > b1) {
-                    b1 = sc; e1 = e;
-                }
-            }
-            float m2 = fmaxf(v[e0], v[e1]);
-            float p0 = expf(v[e0] - m2);
-            float p1 = expf(v[e1] - m2);
-            float inv_s = 1.0f / (p0 + p1);
-            chosen_out[row * 2] = e0;
-            chosen_out[row * 2 + 1] = e1;
-            weights_out[row * 2] = p0 * inv_s;
-            weights_out[row * 2 + 1] = p1 * inv_s;
-        }
-    }
-    SPECENC_PDL_TRIGGER();
-}
-
-void residual_rmsnorm_shift_router_d768_bf16(
-    torch::Tensor x,
-    torch::Tensor add,
-    torch::Tensor norm_w,
-    torch::Tensor shift,
-    torch::Tensor router_w,
-    torch::Tensor shift_logits,
-    torch::Tensor sel_bias,
-    torch::Tensor out_z,
-    torch::Tensor chosen_out,
-    torch::Tensor weights_out,
-    double eps,
-    int64_t streams,
-    bool use_pdl) {
-    c10::cuda::CUDAGuard device_guard(x.device());
-    int32_t rows = (int32_t)(x.numel() / 768);
-    if (rows == 0) return;
-    int blocks = (rows + 31) / 32;
-    auto stream = at::cuda::getCurrentCUDAStream();
-    launch_maybe_pdl(
-        residual_rmsnorm_shift_router_d768_bf16_kernel, dim3(blocks), dim3(256), stream, use_pdl,
-        reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(add.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(shift.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(router_w.data_ptr()),
-        shift_logits.data_ptr<float>(),
-        sel_bias.data_ptr<float>(),
-        reinterpret_cast<__nv_bfloat16*>(out_z.data_ptr()),
-        chosen_out.data_ptr<int32_t>(),
-        weights_out.data_ptr<float>(),
-        rows, (int32_t)streams, (float)eps);
-}
-
 void cublaslt_gemm_gelu_out(torch::Tensor a, torch::Tensor b_t, torch::Tensor out) {
     c10::cuda::CUDAGuard device_guard(a.device());
     TORCH_CHECK(a.is_contiguous() && b_t.is_contiguous() && out.is_contiguous());
@@ -3935,7 +3018,7 @@ def get_ops():
             from torch.utils.cpp_extension import load_inline
 
             _MOD = load_inline(
-                name="specenc_cuda_ops_bf16_m1",
+                name="specenc_cuda_ops_bf16_clean3",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[
@@ -3949,12 +3032,9 @@ def get_ops():
                     "cublaslt_gemm_gelu_out",
                     "cublaslt_gemm_out",
                     "moe_cublaslt_ffn_bf16",
-                    "preshift_rmsnorm_d768_bf16",
                     "preshift_rmsnorm_d768_bf16_v2",
                     "residual_rmsnorm_shift_d768_bf16",
                     "moe_combine_next_norm_d768_bf16",
-                    "router_top2_bf16",
-                    "residual_rmsnorm_shift_router_d768_bf16",
                     "residual_rmsnorm_shift_router_d768_v2_bf16",
                     "rmsnorm_bf16",
                     "expand_init_norm_d768_bf16",
