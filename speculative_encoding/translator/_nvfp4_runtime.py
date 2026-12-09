@@ -522,6 +522,11 @@ def _block_fast_cache_nvfp4(block, state, memory_state, dtype, use_nvfp4: bool =
     )
     if block.__dict__.get("_fast_block_key_nvfp4") == key:
         return block.__dict__["_fast_block_cache_nvfp4"]
+    if block.self_attn.qkv.weight.untyped_storage().nbytes() == 0:
+        raise RuntimeError(
+            "BF16 weights were released by release_bf16_weights_for_nvfp4; "
+            "re-quantizing for a new source/state is not supported"
+        )
     ffn = block.ffn
     self_shift = block.self_state_map(state).detach().to(dtype).contiguous()
     ffn_shift = block.ffn_state_map(state).detach().to(dtype).contiguous()

@@ -1949,12 +1949,14 @@ void cublaslt_fp8_bmm_s(
     __nv_bfloat16* o_base = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
     const float* sa_p = scale_a.data_ptr<float>();
     const float* sb_p = scale_b.data_ptr<float>();
+    int64_t sb_stride = scale_b.dim() > 1 ? scale_b.stride(0) : 1;
+    TORCH_CHECK((sb_stride * (int64_t)sizeof(float)) % 16 == 0, "per-layer FP8 scale_b rows must be 16-byte aligned");
     for (int64_t l = 0; l < L; ++l) {
         run_cublaslt_fp8_scalar_ptr(
             handle, stream, dev, 0, aux.ws[0],
             a_base + l * M * K,
             b_base + l * N * K,
-            sa_p, sb_p + l, nullptr, nullptr,
+            sa_p, sb_p + l * sb_stride, nullptr, nullptr,
             o_base + l * M * N,
             M, N, K, false, false, false, fast_accum);
     }
@@ -2173,7 +2175,7 @@ def get_fp8_ops():
             from torch.utils.cpp_extension import load_inline
 
             _MOD = load_inline(
-                name="specenc_fp8_ops_clean2",
+                name="specenc_fp8_ops_clean3",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[
@@ -2194,7 +2196,10 @@ def get_fp8_ops():
                 extra_ldflags=["-lcublasLt"],
                 verbose=False,
             )
-        except Exception:
+        except Exception as exc:
+            import sys
+
+            print(f"[specenc._cuda_ops_fp8] JIT compile failed: {exc}", file=sys.stderr, flush=True)
             _FAILED = True
             return None
     return _MOD

@@ -956,6 +956,7 @@ class KVWriter:
             use_fp8_kv = (
                 FI._use_fp8_kv(states.device)
                 and folded["w_fused_fp8"] is not None
+                and folded["w_fused_fp8"].shape[1] % 16 == 0
                 and folded["readout"] is not None
                 and states.shape[-1] == 768
                 and states.shape[1] <= 16

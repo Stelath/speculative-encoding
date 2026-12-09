@@ -1305,14 +1305,15 @@ def _get_bf16_aux_stream(device: torch.device) -> torch.cuda.Stream:
 
 def _run_fast_blocks(blocks, x, state, layout, memory=None, memory_state=None, start_tok=None):
     device = x.device
-    if _use_nvfp4(device):
+    capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing and _use_nvfp4(device):
         from speculative_encoding.translator._nvfp4_runtime import run_fast_blocks_nvfp4, _nvfp4_supported
 
         if _nvfp4_supported(device):
             return run_fast_blocks_nvfp4(
                 blocks, x, state, layout, memory=memory, memory_state=memory_state, start_tok=start_tok
             )
-    if _use_fp8(device):
+    if not capturing and _use_fp8(device):
         from speculative_encoding.translator._cuda_ops_fp8 import get_fp8_ops
         from speculative_encoding.translator._fp8_runtime import run_fast_blocks_fp8
 

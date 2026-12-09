@@ -1723,7 +1723,10 @@ def get_nvfp4_ops():
                 extra_ldflags=["-lcublasLt"],
                 verbose=False,
             )
-        except Exception:
+        except Exception as exc:
+            import sys
+
+            print(f"[specenc._cuda_ops_nvfp4] JIT compile failed: {exc}", file=sys.stderr, flush=True)
             _FAILED = True
             return None
     return _MOD
